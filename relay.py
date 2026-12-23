@@ -182,9 +182,9 @@ def run_tool(name: str, arguments: dict) -> str:
                     city, ["Vancouver", "Tokyo"], n=1, cutoff=0.45)
                 if close:
                     city = close[0]
-            import urllib.request
+            import urllib.parse
             geo_url = ("https://geocoding-api.open-meteo.com/v1/search"
-                       "?name=" + urllib.request.quote(city) + "&count=1")
+                       "?name=" + urllib.parse.quote(city) + "&count=1")
             with urllib.request.urlopen(geo_url, timeout=10) as resp:
                 geo = json.load(resp)
             if not geo.get("results"):
@@ -461,7 +461,12 @@ async def page_turn(conn, config, tts, brain) -> None:
         frame = json.loads(await conn.recv())
         ftype = frame.get("type")
         if ftype == "audio_chunk":
-            buf.extend(base64.b64decode(frame["data"]))
+            chunk = base64.b64decode(frame["data"])
+            if len(buf) + len(chunk) > MAX_TURN_BYTES:
+                await conn.send(json.dumps(
+                    {"type": "status", "status": "Recording limit reached."}))
+                break
+            buf.extend(chunk)
         elif ftype == "end_turn":
             break
     print(f"turn: received {len(buf)} PCM bytes ({len(buf)/2/24000:.2f}s)", flush=True)
@@ -476,7 +481,7 @@ async def page_turn(conn, config, tts, brain) -> None:
 
     def producer() -> None:
         try:
-            for piece in omni.iter_pieces(bytes(buf)):
+            for piece in brain.iter_pieces(bytes(buf)):
                 loop.call_soon_threadsafe(piece_q.put_nowait, ("piece", piece))
         except Exception as exc:  # noqa: BLE001
             import traceback; traceback.print_exc()
