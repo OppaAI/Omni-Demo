@@ -88,9 +88,7 @@ Open http://localhost:8092, hold the mic button, talk, release.
 ## TTS backend note
 
 The current voice path is **Irodori-TTS v5 PDD4 via speech.cpp**
-(C++ ggml, Vulkan/CPU — no PyTorch). The relay also keeps a legacy
-**MioTTS** backend (`TTS=miotts`, mio-tts-server :18089) used before
-the switch; set `TTS=irodori` (default in `.env`) for Irodori.
+(C++ ggml, Vulkan/CPU — no PyTorch). The relay also keeps a 
 
 ## Credits / thanks
 

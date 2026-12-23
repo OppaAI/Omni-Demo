@@ -132,145 +132,6 @@ def sanitize(text: str) -> str:
 
 
 # --------------------------------------------------------------------------
-# Legacy brain: MiniCPM-o (BRAIN=omni; GemmaBrain is the default)
-
-
-class Omni:
-    """Legacy brain: MiniCPM-o via llama-omni-server (unused by default).
-
-    Kept switchable with BRAIN=omni; the shipped default is GemmaBrain.
-    """
-
-    def __init__(self, base: str, model_dir: str, output_dir: str,
-                 voice_audio: str, system: str):
-        self.base = base
-        self.model_dir = model_dir
-        self.output_dir = output_dir
-        self.voice_audio = voice_audio
-        self.system = system
-        self.cnt = 0
-        self.round_idx = 0
-
-    def init(self) -> None:
-        import urllib.request
-        body = json.dumps({
-            "media_type": 2, "use_tts": True, "duplex_mode": False,
-            "model_dir": self.model_dir, "tts_bin_dir": f"{self.model_dir}/tts",
-            "tts_gpu_layers": 100, "token2wav_device": "gpu:0",
-            "output_dir": self.output_dir,
-            "voice_audio": self.voice_audio,
-            "voice_clone_prompt": "",
-            "assistant_prompt": self.system or "You are a friendly voice assistant.",
-        }).encode()
-        req = urllib.request.Request(f"{self.base}/v1/stream/omni_init", data=body,
-                                     headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=120, context=_ssl_unverified()) as resp:
-            payload = json.load(resp)
-        if not payload.get("success"):
-            raise RuntimeError(f"omni_init failed: {payload}")
-
-    def iter_pieces(self, pcm24: bytes):
-        """Prefill pcm, then yield incremental text pieces from the SSE stream.
-
-        Genuinely incremental: urllib yields lines as they arrive, so the first
-        sentence is available well before the full reply.
-        """
-        import urllib.request
-        wav16 = pcm24_to_wav16(pcm24)
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-            tmp.write(wav16)
-            tmp.flush()
-            path = tmp.name
-        try:
-            body = json.dumps({
-                "audio_path_prefix": path, "img_path_prefix": "",
-                "cnt": self.cnt,
-            }).encode()
-            req = urllib.request.Request(f"{self.base}/v1/stream/prefill", data=body,
-                                         headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=30, context=_ssl_unverified()) as resp:
-                resp.read()
-            self.cnt += 1
-
-            body = json.dumps({
-                "stream": True, "round_idx": self.round_idx,
-                # MiniCPM stops at the first pause by default; give replies room
-                "n_predict": 200,
-            }).encode()
-            req = urllib.request.Request(f"{self.base}/v1/stream/decode", data=body,
-                                         headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=120, context=_ssl_unverified()) as resp:
-                for raw in resp:
-                    line = raw.decode("utf-8", "replace").strip()
-                    if not line.startswith("data:"):
-                        continue
-                    data = line[6:]
-                    if data == "[DONE]":
-                        break
-                    try:
-                        event = json.loads(data)
-                    except json.JSONDecodeError:
-                        continue
-                    piece = event.get("content") or event.get("text")
-                    if piece:
-                        yield piece
-            self.round_idx += 1
-        finally:
-            os.unlink(path)
-
-    def turn(self, pcm24: bytes) -> str:
-        """Mic PCM (24k) -> reply text (speech handled separately)."""
-        import urllib.request
-        wav16 = pcm24_to_wav16(pcm24)
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-            tmp.write(wav16)
-            path = tmp.name
-        try:
-            body = json.dumps({
-                "audio_path_prefix": path, "img_path_prefix": "",
-                "cnt": self.cnt,
-            }).encode()
-            req = urllib.request.Request(f"{self.base}/v1/stream/prefill", data=body,
-                                         headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=30, context=_ssl_unverified()) as resp:
-                resp.read()
-            self.cnt += 1
-
-            texts = []
-            body = json.dumps({
-                "stream": True, "round_idx": self.round_idx,
-                # MiniCPM stops at the first pause by default; give replies room
-                "n_predict": 200,
-            }).encode()
-            req = urllib.request.Request(f"{self.base}/v1/stream/decode", data=body,
-                                         headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=120, context=_ssl_unverified()) as resp:
-                for raw in resp:
-                    line = raw.decode("utf-8", "replace").strip()
-                    if not line.startswith("data:"):
-                        continue
-                    data = line[6:]
-                    if data == "[DONE]":
-                        break
-                    try:
-                        event = json.loads(data)
-                    except json.JSONDecodeError:
-                        continue
-                    if event.get("content"):
-                        texts.append(event["content"])
-                    if event.get("text"):
-                        texts.append(event["text"])
-            self.round_idx += 1
-            return "".join(texts).strip()
-        finally:
-            os.unlink(path)
-
-
-# --------------------------------------------------------------------------
-# Gemma 4 brain (llama-server chat completions, audio in)
-
-
-# --------------------------------------------------------------------------
 # tools (local): time + weather
 
 
@@ -519,44 +380,14 @@ class GemmaBrain:
 
 
 # --------------------------------------------------------------------------
-# her voice (MioTTS)
-
-
-class MioTTS:
-    """Legacy voice: MioTTS server (TTS=miotts; default is IrodoriTTS).
-
-    Kept switchable for Jetson-side deployments.
-    """
-
-    def __init__(self, base_url: str, ref_key: str):
-        self.base_url = base_url
-        self.ref_key = ref_key
-
-    def speak(self, text: str) -> bytes:
-        """Text -> WAV bytes (native rate, via mio-tts-server /mio/tts/stream)."""
-        payload = json.dumps({
-            "text": sanitize(text) or "Hello.",
-            "reference_key": self.ref_key,
-            "temp": 0.8,
-            "top_p": 0.95,
-            "n_predict": 600,
-        }).encode()
-
-        def _post() -> bytes:
-            req = urllib.request.Request(
-                f"{self.base_url}/mio/tts/stream", data=payload,
-                headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=120) as resp:
-                return resp.read()
-
-        return _post()
+# her voice (Irodori-TTS v5 via speech.cpp)
 
 
 class IrodoriTTS:
     """Irodori-TTS v5 server (OpenAI-compatible /v1/audio/speech).
 
     Voice from a registered reference file (voices/<name>.wav on the
-    server, e.g. 'aiko'). Returns WAV bytes like MioTTS.speak.
+    server, e.g. 'aiko'). Returns WAV bytes.
     """
 
     def __init__(self, base_url: str, voice: str):
@@ -622,9 +453,8 @@ _WHISPER = None
 # websocket session
 
 
-async def page_turn(conn: ServerConnection, config: dict, tts: MioTTS,
-                    omni: "Omni") -> None:
-    """One hold-to-talk turn: mic PCM -> omni text, MioTTS her-voice out."""
+async def page_turn(conn, config, tts, brain) -> None:
+    """One hold-to-talk turn: mic PCM -> brain text, her-voice out."""
     buf = bytearray()
     MAX_TURN_BYTES = int(20 * MIC_RATE * 2)  # cap turns at 20 s of audio
     while True:
@@ -640,7 +470,7 @@ async def page_turn(conn: ServerConnection, config: dict, tts: MioTTS,
     await conn.send(json.dumps({"type": "status", "status": "thinking…"}))
 
     # Stream reply text from omni piece-by-piece; each complete sentence is
-    # handed to MioTTS immediately so speech starts long before the reply ends.
+    # handed to the TTS immediately so speech starts long before the reply ends.
     loop = asyncio.get_running_loop()
     piece_q: "asyncio.Queue" = asyncio.Queue()
 
@@ -692,11 +522,10 @@ async def page_turn(conn: ServerConnection, config: dict, tts: MioTTS,
 
 
 
-async def handler(conn: ServerConnection, config: dict, tts: MioTTS,
-                  omni: "Omni") -> None:
+async def handler(conn, config, tts, brain) -> None:
     try:
         while True:
-            await page_turn(conn, config, tts, omni)
+            await page_turn(conn, config, tts, brain)
     except Exception as exc:  # noqa: BLE001 - keep the server alive per client
         import traceback; traceback.print_exc()
         print(f"session ended: {type(exc).__name__}: {exc}", flush=True)
@@ -734,32 +563,18 @@ def serve_static(connection: ServerConnection, request, config: dict):
 
 
 async def main(host: str, port: int, config: dict) -> None:
-    if config.get("BRAIN", "omni") == "gemma" and \
-            config.get("TTS", "miotts") == "irodori":
-        tts = IrodoriTTS(config.get("IRODORI_URL", "http://127.0.0.1:18089"),
-                         config.get("IRODORI_VOICE", "aiko"))
-    else:
-        tts = MioTTS(config.get("MIOTTS_URL", "http://127.0.0.1:18089"),
-                     config.get("MIOTTS_REF", "aiko"))
-    if config.get("BRAIN", "omni") == "gemma":
-        omni = GemmaBrain(
-            config.get("GEMMA_URL", "http://127.0.0.1:18061"),
-            config.get("SYSTEM", ""),
-        )
-    else:
-        omni = Omni(
-            config.get("OMNI_URL", "https://127.0.0.1:19080"),
-            config.get("OMNI_MODEL_DIR", "/var/tmp/minicpmo45"),
-            config.get("OMNI_OUT", "/tmp/opencode/omni_out"),
-            os.path.expanduser(config.get("VOICE_AUDIO", "~/Aiko-chan/assets/Aiko.wav")),
-            config.get("SYSTEM", ""),
-        )
-    await asyncio.to_thread(omni.init)
-    print(f"brain ready ({type(omni).__name__})", flush=True)
+    tts = IrodoriTTS(config.get("IRODORI_URL", "http://127.0.0.1:18089"),
+                     config.get("IRODORI_VOICE", "rei"))
+    brain = GemmaBrain(
+        config.get("GEMMA_URL", "http://127.0.0.1:18061"),
+        config.get("SYSTEM", ""),
+    )
+    await asyncio.to_thread(brain.init)
+    print(f"brain ready ({type(brain).__name__})", flush=True)
     origins = [f"http://localhost:{port}", f"http://127.0.0.1:{port}"]
     print(f"Open http://localhost:{port}", flush=True)
     async with serve(
-        lambda page: handler(page, config, tts, omni),
+        lambda page: handler(page, config, tts, brain),
         host, port, max_size=None, origins=origins,
         process_request=lambda conn, req: serve_static(conn, req, config),
     ):
@@ -775,17 +590,9 @@ if __name__ == "__main__":
     cfg = load_env()
     cfg.setdefault("SOUL_FILE", "~/Aiko-chan/persona/SOUL.md")
     cfg.setdefault("USER_NAME", "Oppa")
-    cfg.setdefault("MIOTTS_URL", "http://127.0.0.1:18089")
-    cfg.setdefault("MIOTTS_REF", "aiko")
-    cfg.setdefault("OMNI_URL", "https://127.0.0.1:19080")
-    cfg.setdefault("OMNI_MODEL_DIR", "/var/tmp/minicpmo45")
-    cfg.setdefault("OMNI_OUT", "/tmp/opencode/omni_out")
-    cfg.setdefault("BRAIN", "omni")
-    cfg.setdefault("TTS", "irodori")
     cfg.setdefault("IRODORI_URL", "http://127.0.0.1:18089")
-    cfg.setdefault("IRODORI_VOICE", "aiko")
+    cfg.setdefault("IRODORI_VOICE", "rei")
     cfg.setdefault("GEMMA_URL", "http://127.0.0.1:18061")
-    cfg.setdefault("VOICE_AUDIO", "~/Aiko-chan/assets/Aiko.wav")
     cfg.setdefault("INSTRUCTIONS", "You are a friendly voice assistant.")
     cfg["SYSTEM"] = load_system_prompt(cfg)
     port = args.port or int(cfg.get("PORT", "8092"))
