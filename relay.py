@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Aiko-fish relay: browser mic -> MiniCPM-o 4.5 (llama.cpp-omni :19080)
--> MioTTS her-voice (:18089) -> browser. Plus the Three.js avatar page.
+"""Omni relay: browser mic -> Gemma 4 E4B (llama-server :18061)
+-> Irodori-TTS her-voice (speech.cpp :18089) -> browser. Three.js avatar page.
 
 Config comes from ./.env (see README.md).
 """
