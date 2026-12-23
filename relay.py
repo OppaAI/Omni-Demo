@@ -40,6 +40,12 @@ WS_PATH = "/ws"
 MIC_RATE = 24000       # mic-worklet posts 24 kHz mono
 THINKER_RATE = 16000   # thinker audio frontend is 16 kHz
 
+SENSEVOICE_BIN = os.getenv("SENSEVOICE_BIN",
+                           os.path.expanduser("~/sensevoice-cpp/build/bin/sense-voice-main"))
+SENSEVOICE_MODEL = os.getenv(
+    "SENSEVOICE_MODEL",
+    os.path.expanduser("~/sensevoice-cpp/models/sense-voice-small-q8_0.gguf"))
+
 # --------------------------------------------------------------------------
 # config
 
@@ -89,16 +95,26 @@ def _ssl_unverified():
 
 
 def pcm24_to_wav16(pcm: bytes) -> bytes:
-    """24 kHz 16-bit mono PCM -> 16 kHz WAV, via ffmpeg (raw s16le on stdin)."""
-    out = subprocess.run(
-        ["ffmpeg", "-y", "-loglevel", "error",
-         "-f", "s16le", "-ar", str(MIC_RATE), "-ac", "1", "-i", "-",
-         "-ar", str(THINKER_RATE), "-ac", "1", "-f", "wav", "pipe:1"],
-        input=pcm, capture_output=True, timeout=30,
-    )
-    if out.returncode != 0 or not out.stdout:
-        raise RuntimeError(f"ffmpeg resample failed: {out.stderr.decode()[:200]}")
-    return out.stdout
+    """24 kHz 16-bit mono PCM -> 16 kHz WAV file bytes, via ffmpeg.
+
+    Writes to a real temp file (not a pipe): piped WAVs get 0xFFFFFFFF
+    size fields, which some readers (sense-voice) reject.
+    """
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+        out_path = tmp.name
+    try:
+        out = subprocess.run(
+            ["ffmpeg", "-y", "-loglevel", "error",
+             "-f", "s16le", "-ar", str(MIC_RATE), "-ac", "1", "-i", "-",
+             "-ar", str(THINKER_RATE), "-ac", "1", "-f", "wav", out_path],
+            input=pcm, capture_output=True, timeout=30,
+        )
+        if out.returncode != 0:
+            raise RuntimeError(f"ffmpeg resample failed: {out.stderr.decode()[:200]}")
+        with open(out_path, "rb") as fh:
+            return fh.read()
+    finally:
+        os.unlink(out_path)
 
 
 
@@ -116,11 +132,14 @@ def sanitize(text: str) -> str:
 
 
 # --------------------------------------------------------------------------
-# MiniCPM-o brain (llama.cpp-omni server, /v1/stream/* API)
+# Legacy brain: MiniCPM-o (BRAIN=omni; GemmaBrain is the default)
 
 
 class Omni:
-    """MiniCPM-o half-duplex brain over llama-omni-server's /v1/stream/* API."""
+    """Legacy brain: MiniCPM-o via llama-omni-server (unused by default).
+
+    Kept switchable with BRAIN=omni; the shipped default is GemmaBrain.
+    """
 
     def __init__(self, base: str, model_dir: str, output_dir: str,
                  voice_audio: str, system: str):
@@ -160,6 +179,7 @@ class Omni:
         wav16 = pcm24_to_wav16(pcm24)
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
             tmp.write(wav16)
+            tmp.flush()
             path = tmp.name
         try:
             body = json.dumps({
@@ -503,9 +523,9 @@ class GemmaBrain:
 
 
 class MioTTS:
-    """Local MioTTS-0.4B server with Aiko's cloned voice (reference key 'aiko'),
+    """Legacy voice: MioTTS server (TTS=miotts; default is IrodoriTTS).
 
-    The proven her-voice path (MiniCPM's native clone doesn't match hers).
+    Kept switchable for Jetson-side deployments.
     """
 
     def __init__(self, base_url: str, ref_key: str):
@@ -565,19 +585,31 @@ def transcribe(pcm24: bytes) -> str:
     """
     try:
         wav16 = pcm24_to_wav16(pcm24)
-        import io as _io
-        import numpy as _np
-        import wave as _wave
-        with _wave.open(_io.BytesIO(wav16), "rb") as wf:
-            frames = wf.readframes(wf.getnframes())
-        audio = _np.frombuffer(frames, dtype=_np.int16).astype(_np.float32) / 32768.0
-        from faster_whisper import WhisperModel
-        global _WHISPER
-        if _WHISPER is None:
-            _WHISPER = WhisperModel("small", device="cpu", compute_type="int8")
-        segments, info = _WHISPER.transcribe(audio, beam_size=1)
-        text = " ".join(s.text for s in segments).strip()
-        return f"[{info.language}] {text}" if text else ""
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+            tmp.write(wav16)
+            path = tmp.name
+        try:
+            out = subprocess.run(
+                [SENSEVOICE_BIN, "-m", SENSEVOICE_MODEL, path],
+                capture_output=True, timeout=120).stdout.decode("utf-8", "replace")
+        finally:
+            os.unlink(path)
+        texts = []
+        for line in out.splitlines():
+            s = line.strip()
+            if s and "] " in s:
+                texts.append(s.split("] ", 1)[1].strip())
+        text = " ".join(texts).strip()
+        if not text:
+            return ""
+        # Cheap language tag from script: kana => Japanese, CJK => Chinese.
+        if any("\u3040" <= ch <= "\u30ff" for ch in text):
+            lang = "ja"
+        elif any("\u4e00" <= ch <= "\u9fff" for ch in text):
+            lang = "zh"
+        else:
+            lang = "en"
+        return f"[{lang}] {text}"
     except Exception as exc:  # noqa: BLE001
         print(f"transcribe failed: {type(exc).__name__}: {exc}", flush=True)
         return ""
@@ -749,7 +781,7 @@ if __name__ == "__main__":
     cfg.setdefault("OMNI_MODEL_DIR", "/var/tmp/minicpmo45")
     cfg.setdefault("OMNI_OUT", "/tmp/opencode/omni_out")
     cfg.setdefault("BRAIN", "omni")
-    cfg.setdefault("TTS", "miotts")
+    cfg.setdefault("TTS", "irodori")
     cfg.setdefault("IRODORI_URL", "http://127.0.0.1:18089")
     cfg.setdefault("IRODORI_VOICE", "aiko")
     cfg.setdefault("GEMMA_URL", "http://127.0.0.1:18061")
