@@ -182,9 +182,9 @@ def run_tool(name: str, arguments: dict) -> str:
                     city, ["Vancouver", "Tokyo"], n=1, cutoff=0.45)
                 if close:
                     city = close[0]
-            import urllib.request
+            import urllib.parse
             geo_url = ("https://geocoding-api.open-meteo.com/v1/search"
-                       "?name=" + urllib.request.quote(city) + "&count=1")
+                       "?name=" + urllib.parse.quote(city) + "&count=1")
             with urllib.request.urlopen(geo_url, timeout=10) as resp:
                 geo = json.load(resp)
             if not geo.get("results"):
@@ -234,7 +234,6 @@ class GemmaBrain:
         # ASR transcript anchors tool-routing on the text path (audio-only
         # turns make Gemma answer from its audio prior without calling).
         said = transcribe(pcm24)
-        globals()["_last_said"] = said
         # Reply in the SAME language as the spoken turn (Gemma defaults
         # to English otherwise, whatever the question language).
         _lang_tag = None
@@ -259,15 +258,17 @@ class GemmaBrain:
         messages = ([{"role": "system", "content": self.system}]
                     if self.system else []) + self.history +                    [{"role": "user", "content": content}]
         final_text = ""
-        for _round in range(3):  # tool-call rounds
+        for _round in range(4):  # 3 tool rounds + final reply round
             body = json.dumps({
                 "model": "gemma-4-E4B-it",
                 "messages": messages,
                 "temperature": 0.3,
                 "max_tokens": 400,
                 "stream": True,
-                "tools": TOOLS,
-                "tool_choice": "auto",
+                # Last round: no tools, so a 3rd tool result always
+                # gets a spoken final reply instead of empty text.
+                **({"tools": TOOLS, "tool_choice": "auto"}
+                   if _round < 3 else {}),
                 "chat_template_kwargs": {"enable_thinking": False},
             }).encode()
             req = urllib.request.Request(
@@ -323,7 +324,7 @@ class GemmaBrain:
                     # Inject a completed round (tool call + live result)
                     # so the answer is grounded; else nudge for a retry.
                     import uuid as _uuid
-                    said_here = globals().get("_last_said", "") or ""
+                    said_here = said or ""
                     low = said_here.lower()
                     _wx_keys = ("weather", "forecast", "天気", "tokyo", "東京",
                                 "vancouver", "バンクーバー", "temperature",
@@ -457,11 +458,20 @@ async def page_turn(conn, config, tts, brain) -> None:
     """One hold-to-talk turn: mic PCM -> brain text, her-voice out."""
     buf = bytearray()
     MAX_TURN_BYTES = int(20 * MIC_RATE * 2)  # cap turns at 20 s of audio
+    capped = False
     while True:
         frame = json.loads(await conn.recv())
         ftype = frame.get("type")
         if ftype == "audio_chunk":
-            buf.extend(base64.b64decode(frame["data"]))
+            if capped:
+                continue  # discard tail until end_turn, no second reply
+            chunk = base64.b64decode(frame["data"])
+            if len(buf) + len(chunk) > MAX_TURN_BYTES:
+                capped = True
+                await conn.send(json.dumps(
+                    {"type": "status", "status": "Recording limit reached."}))
+                continue
+            buf.extend(chunk)
         elif ftype == "end_turn":
             break
     print(f"turn: received {len(buf)} PCM bytes ({len(buf)/2/24000:.2f}s)", flush=True)
@@ -476,7 +486,7 @@ async def page_turn(conn, config, tts, brain) -> None:
 
     def producer() -> None:
         try:
-            for piece in omni.iter_pieces(bytes(buf)):
+            for piece in brain.iter_pieces(bytes(buf)):
                 loop.call_soon_threadsafe(piece_q.put_nowait, ("piece", piece))
         except Exception as exc:  # noqa: BLE001
             import traceback; traceback.print_exc()
