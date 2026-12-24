@@ -193,15 +193,14 @@ class MemoryStore:
         text = " ".join((text or "").split())
         if not text:
             return False
+        emo = emotion_score(text) if emotion is None else _clamp01(emotion)
+        sal = (0.4 + 0.6 * emo) if salience is None else _clamp01(salience)
+        vec, model = self._vec(text)  # may be a network call: no lock held
         with self._lock:
-            dup = self.db.execute(
-                "SELECT 1 FROM semantic WHERE lower(text)=lower(?)",
-                (text,)).fetchone()
-            if dup:
+            folded = text.casefold()
+            if any(r[0].casefold() == folded for r in
+                   self.db.execute("SELECT text FROM semantic")):
                 return False
-            emo = emotion_score(text) if emotion is None else _clamp01(emotion)
-            sal = (0.4 + 0.6 * emo) if salience is None else _clamp01(salience)
-            vec, model = self._vec(text)
             self._write(
                 "INSERT OR IGNORE INTO semantic (ts,kind,text,emotion,"
                 "salience,embedding,embed_model,source_id)"
@@ -235,33 +234,39 @@ class MemoryStore:
                 "SELECT id FROM entity WHERE name=?", (name,)).fetchone()
             return int(row[0])
 
-    def link_entities(self, src: str, dst: str, relation: str) -> None:
+    def link_entities(self, src: str, dst: str, relation: str) -> bool:
         with self._lock:
             a = self._ensure_entity(src)
             b = self._ensure_entity(dst)
-            self._write(
+            cur = self._write(
                 "INSERT OR IGNORE INTO entity_link VALUES (?,?,?)",
                 (a, b, relation))
+            return cur.rowcount > 0
 
-    def add_procedural(self, name: str, steps: str) -> None:
+    def add_procedural(self, name: str, steps: str) -> bool:
+        """Insert or replace a skill; True only if the name is new."""
         vec, model = self._vec(name + " " + steps)
-        self._write(
-            "INSERT OR REPLACE INTO procedural"
-            " (ts,name,steps,embedding,embed_model) VALUES (?,?,?,?,?)",
-            (time.time(), name, steps, vec, model))
+        with self._lock:
+            is_new = self.db.execute(
+                "SELECT 1 FROM procedural WHERE name=?",
+                (name,)).fetchone() is None
+            self._write(
+                "INSERT OR REPLACE INTO procedural"
+                " (ts,name,steps,embedding,embed_model) VALUES (?,?,?,?,?)",
+                (time.time(), name, steps, vec, model))
+            return is_new
 
     def add_prospective(self, text: str,
                         due: float | None = None) -> bool:
         text = " ".join((text or "").split())
         if not text:
             return False
+        vec, model = self._vec(text)  # may be a network call: no lock held
         with self._lock:
-            dup = self.db.execute(
-                "SELECT 1 FROM prospective WHERE done=0"
-                " AND lower(text)=lower(?)", (text,)).fetchone()
-            if dup:
+            folded = text.casefold()
+            if any(r[0].casefold() == folded for r in self.db.execute(
+                    "SELECT text FROM prospective WHERE done=0")):
                 return False
-            vec, model = self._vec(text)
             self._write(
                 "INSERT INTO prospective (ts,due,text,embedding,embed_model)"
                 " VALUES (?,?,?,?,?)",
@@ -363,11 +368,9 @@ class MemoryStore:
                 match = pattern.search(text)
                 if match:
                     fact = template.format(match.group(1).strip(" ."))
-                    before = self.db.execute(
-                        "SELECT COUNT(*) FROM semantic WHERE text=?",
-                        (fact,)).fetchone()[0]
-                    self.add_semantic(fact, kind=kind, source_id=row_id)
-                    made += 0 if before else 1
+                    if self.add_semantic(fact, kind=kind,
+                                         source_id=row_id):
+                        made += 1
             try:
                 self.db.execute(
                     "UPDATE episodic SET consolidated=1 WHERE id=?",
@@ -395,33 +398,35 @@ class MemoryStore:
             kind = item.get("kind")
             if kind not in ("fact", "preference"):
                 kind = "fact"
-            if self.add_semantic(str(item.get("text", ""))[:300], kind=kind,
+            if self.add_semantic(_str(item.get("text"), 300), kind=kind,
                                  source_id=source_id,
                                  emotion=item.get("emotion", emo),
                                  salience=item.get("salience", sal)):
                 counts["semantic"] += 1
         for item in _items(data.get("entities")):
-            name = str(item.get("name", "")).strip()[:80]
+            name = _str(item.get("name"), 80)
             if name:
-                self.upsert_entity(name,
-                                   kind=str(item.get("kind", "thing"))[:40],
-                                   notes=str(item.get("notes", ""))[:300])
-                counts["entity"] += 1
+                with self._lock:
+                    is_new = self.db.execute(
+                        "SELECT 1 FROM entity WHERE name=?",
+                        (name,)).fetchone() is None
+                    self.upsert_entity(
+                        name, kind=_str(item.get("kind"), 40) or "thing",
+                        notes=_str(item.get("notes"), 300))
+                counts["entity"] += 1 if is_new else 0
         for item in _items(data.get("links")):
-            src = str(item.get("src", "")).strip()[:80]
-            dst = str(item.get("dst", "")).strip()[:80]
-            rel = str(item.get("relation", "")).strip()[:80]
-            if src and dst and rel:
-                self.link_entities(src, dst, rel)
+            src = _str(item.get("src"), 80)
+            dst = _str(item.get("dst"), 80)
+            rel = _str(item.get("relation"), 80)
+            if src and dst and rel and self.link_entities(src, dst, rel):
                 counts["link"] += 1
         for item in _items(data.get("procedural")):
-            name = str(item.get("name", "")).strip()[:80]
-            steps = str(item.get("steps", "")).strip()[:500]
-            if name and steps:
-                self.add_procedural(name, steps)
+            name = _str(item.get("name"), 80)
+            steps = _str(item.get("steps"), 500)
+            if name and steps and self.add_procedural(name, steps):
                 counts["procedural"] += 1
         for item in _items(data.get("prospective")):
-            if self.add_prospective(str(item.get("text", ""))[:300],
+            if self.add_prospective(_str(item.get("text"), 300),
                                     due=_parse_due(item.get("due"))):
                 counts["prospective"] += 1
         if source_id is not None:
@@ -432,6 +437,11 @@ class MemoryStore:
     def close(self) -> None:
         with self._lock:
             self.db.close()
+
+
+def _str(value, limit: int) -> str:
+    """String field or empty; nulls/containers never become text."""
+    return value.strip()[:limit] if isinstance(value, str) else ""
 
 
 def _clamp01(value) -> float:

@@ -137,7 +137,19 @@ def test_extraction_writes_all_layers_episodic_immutable(tmp_path):
     assert any(h["layer"] == "entity" for h in mem.recall("Louis cat"))
     # re-extraction dedupes semantic/prospective
     counts2 = ext.extract_turn(eid, "again", "ok")
-    assert counts2["semantic"] == 0 and counts2["prospective"] == 0
+    assert counts2 == {"semantic": 0, "entity": 0, "link": 0,
+                       "procedural": 0, "prospective": 0}
+    # unicode casefold dedupe + null fields never stored as text
+    mem.apply_extraction({"semantic": [
+        {"kind": "fact", "text": "User likes CAFÉ"}],
+        "entities": [{"name": "Louis", "kind": None, "notes": None}]})
+    mem.apply_extraction({"semantic": [
+        {"kind": "fact", "text": "User likes café"}]})
+    texts = [r[0] for r in mem.db.execute("SELECT text FROM semantic")]
+    assert sum("caf" in t.lower() for t in texts) == 1
+    row = mem.db.execute(
+        "SELECT kind,notes FROM entity WHERE name='Louis'").fetchone()
+    assert row == ("cat", "black park cat")
 
 
 def test_extraction_failure_never_blocks_or_corrupts(tmp_path):
