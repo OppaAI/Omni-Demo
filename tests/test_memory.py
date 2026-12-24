@@ -89,3 +89,94 @@ def test_default_db_path_env(monkeypatch):
     monkeypatch.setenv("MEMORY_DB", "personal.db")
     assert default_db_path() == "personal.db"
     assert default_db_path("explicit.db") == "explicit.db"
+
+
+# -- background LLM extraction ----------------------------------------
+import json as _json
+
+from memory import MemoryExtractor, extract_endpoint, parse_extraction
+
+_FAKE = {
+    "semantic": [
+        {"kind": "preference", "text": "User likes jasmine tea"},
+        {"kind": "fact", "text": "User lives in Vancouver"},
+    ],
+    "entities": [{"name": "Louis", "kind": "cat",
+                  "notes": "black park cat"}],
+    "links": [{"src": "Louis", "dst": "park", "relation": "lives near"}],
+    "procedural": [{"name": "make tea",
+                    "steps": "boil water, steep three minutes"}],
+    "prospective": [{"text": "water the plants", "due": None}],
+    "emotion": 0.8, "salience": 0.9,
+}
+
+
+def _fake_transport(content):
+    def transport(url, payload, headers, timeout):
+        assert url.endswith("/v1/chat/completions")
+        assert payload["model"] == "fake-model"
+        return {"choices": [{"message": {"content": content}}]}
+    return transport
+
+
+def test_extraction_writes_all_layers_episodic_immutable(tmp_path):
+    mem = store(tmp_path)
+    eid = mem.save_turn("I like jasmine tea, Louis is my park cat",
+                        "Noted.")
+    ext = MemoryExtractor(mem, "http://127.0.0.1:18061", "fake-model",
+                          transport=_fake_transport(_json.dumps(_FAKE)),
+                          log=lambda *_: None)
+    counts = ext.extract_turn(eid, "I like jasmine tea", "Noted.")
+    assert counts == {"semantic": 2, "entity": 1, "link": 1,
+                      "procedural": 1, "prospective": 1}
+    row = mem.db.execute(
+        "SELECT user_text,extracted FROM episodic WHERE id=?",
+        (eid,)).fetchone()
+    assert row == ("I like jasmine tea, Louis is my park cat", 1)
+    assert mem.recall("jasmine tea preference")
+    assert any(h["layer"] == "entity" for h in mem.recall("Louis cat"))
+    # re-extraction dedupes semantic/prospective
+    counts2 = ext.extract_turn(eid, "again", "ok")
+    assert counts2 == {"semantic": 0, "entity": 0, "link": 0,
+                       "procedural": 0, "prospective": 0}
+    # unicode casefold dedupe + null fields never stored as text
+    mem.apply_extraction({"semantic": [
+        {"kind": "fact", "text": "User likes CAFÉ"}],
+        "entities": [{"name": "Louis", "kind": None, "notes": None}]})
+    mem.apply_extraction({"semantic": [
+        {"kind": "fact", "text": "User likes café"}]})
+    texts = [r[0] for r in mem.db.execute("SELECT text FROM semantic")]
+    assert sum("caf" in t.lower() for t in texts) == 1
+    row = mem.db.execute(
+        "SELECT kind,notes FROM entity WHERE name='Louis'").fetchone()
+    assert row == ("cat", "black park cat")
+
+
+def test_extraction_failure_never_blocks_or_corrupts(tmp_path):
+    mem = store(tmp_path)
+    eid = mem.save_turn("hello", "hi")
+    def boom(*_a):
+        raise RuntimeError("endpoint down")
+    ext = MemoryExtractor(mem, "http://127.0.0.1:9", "fake-model",
+                          transport=boom, log=lambda *_: None)
+    ext.submit(eid, "hello", "hi")  # worker logs, does not raise
+    ext._q.join()
+    row = mem.db.execute(
+        "SELECT user_text,extracted FROM episodic WHERE id=?",
+        (eid,)).fetchone()
+    assert row == ("hello", 0)
+
+
+def test_extraction_off_by_default_and_endpoint_forms(tmp_path):
+    mem = store(tmp_path)
+    assert MemoryExtractor.from_config(mem, {}) is None
+    assert MemoryExtractor.from_config(
+        mem, {"MEMORY_EXTRACT_URL": "http://x"}) is None
+    assert extract_endpoint("http://h:1") == \
+        "http://h:1/v1/chat/completions"
+    assert extract_endpoint("http://h:1/v1") == \
+        "http://h:1/v1/chat/completions"
+    assert extract_endpoint("http://h:1/v1/chat/completions") == \
+        "http://h:1/v1/chat/completions"
+    assert parse_extraction('```json\n{"semantic": []}\n```') == \
+        {"semantic": []}

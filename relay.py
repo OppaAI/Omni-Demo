@@ -38,9 +38,9 @@ MIC_WORKLET = ROOT / "mic-worklet.js"
 VRM_FILE = ROOT / "Aiko.vrm"
 
 try:
-    from memory import MemoryStore
+    from memory import MemoryExtractor, MemoryStore
 except Exception:  # noqa: BLE001
-    MemoryStore = None
+    MemoryStore = MemoryExtractor = None
 
 WS_PATH = "/ws"
 
@@ -244,10 +244,12 @@ class GemmaBrain:
     thinking is disabled for low latency (measured TTFT ~0.3s cold).
     """
 
-    def __init__(self, base: str, system: str, memory=None):
+    def __init__(self, base: str, system: str, memory=None,
+                 extractor=None):
         self.base = base.rstrip("/")
         self.system = system
         self.memory = memory
+        self.extractor = extractor
         self.history: list = []
         # Memory saves run on one background worker so embedding/SQLite
         # latency never delays the spoken reply.
@@ -260,9 +262,14 @@ class GemmaBrain:
         while True:
             said, final_text = self._save_q.get()
             try:
-                self.memory.save_turn(said, final_text)
+                episodic_id = self.memory.save_turn(said, final_text)
             except Exception:  # noqa: BLE001 - memory never blocks a turn
-                pass
+                continue
+            # LLM extraction queues behind the save, on its own worker,
+            # so it runs during/after TTS and the next prompt - never
+            # in the reply path.
+            if self.extractor is not None:
+                self.extractor.submit(episodic_id, said, final_text)
 
     def init(self) -> None:
         with urllib.request.urlopen(f"{self.base}/health", timeout=15) as resp:
@@ -647,16 +654,22 @@ async def main(host: str, port: int, config: dict) -> None:
     tts = IrodoriTTS(config.get("IRODORI_URL", "http://127.0.0.1:18089"),
                      config.get("IRODORI_VOICE", "rei"))
     memory = None
+    extractor = None
     if MemoryStore is not None and config.get("MEMORY_ENABLED", "1") != "0":
         try:
             memory = MemoryStore(config.get("MEMORY_DB", str(ROOT / "memory.db")))
             print(f"memory ready ({memory.embedder.model})", flush=True)
+            extractor = MemoryExtractor.from_config(memory, config)
+            if extractor is not None:
+                print(f"memory extraction on ({extractor.model} @ "
+                      f"{extractor.endpoint})", flush=True)
         except Exception as exc:  # noqa: BLE001
             print(f"memory disabled: {exc}", flush=True)
     brain = GemmaBrain(
         config.get("GEMMA_URL", "http://127.0.0.1:18061"),
         config.get("SYSTEM", ""),
         memory=memory,
+        extractor=extractor,
     )
     await asyncio.to_thread(brain.init)
     print(f"brain ready ({type(brain).__name__})", flush=True)
