@@ -121,10 +121,12 @@ def pcm24_to_wav16(pcm: bytes) -> bytes:
 
 
 def sanitize(text: str) -> str:
-    """Strip emoji/markup that choke the TTS (same idea as Aiko-chan's speak.py)."""
+    """Strip emoji/markup that choke the TTS (same idea as Aiko-chan's speak.py).
+    Irodori delivery/event tags ([...] and <tag>...</tag>) are kept on purpose.
+    """
     text = re.sub(r"\*+", "", text)
     text = text.replace("—", ", ").replace("–", ", ").replace("`", "")
-    text = re.sub(r"\[|\]|\(|\)", " ", text)
+    text = re.sub(r"\(|\)", " ", text)
     # drop emoji & pictographs (keep letters, digits, punctuation, CJK)
     text = re.sub(
         r"[\U0001F300-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F]+", "", text)
