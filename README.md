@@ -98,6 +98,16 @@ Disable with `MEMORY_ENABLED=0`, move with `MEMORY_DB=path` in `.env`.
 Nightly consolidation (episodic -> semantic):
 `python3 memory.py --consolidate`. Tests: `python3 -m pytest tests/`.
 
+Optional background LLM extraction (off by default): set
+`MEMORY_EXTRACT_URL` + `MEMORY_EXTRACT_MODEL` in `.env` to a local
+OpenAI-compatible endpoint (the brain's llama-server works, or a small
+model). Each turn is queued after the reply and extracted on a worker
+thread during/after TTS, never blocking the reply: facts/preferences
+-> semantic, people/things -> entity graph, how-to -> procedural,
+reminders -> prospective, with emotion/salience scores. Episodic stays
+the raw immutable source; duplicates are ignored, failures are logged
+and leave the turn unextracted.
+
 ## TTS backend note
 
 The current voice path is **Irodori-TTS v5 PDD4 via speech.cpp**

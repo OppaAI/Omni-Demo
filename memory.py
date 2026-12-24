@@ -17,9 +17,11 @@ import hashlib
 import json
 import math
 import os
+import queue
 import re
 import sqlite3
 import threading
+import urllib.request
 import time
 from collections import deque
 from pathlib import Path
@@ -101,7 +103,7 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS episodic (
     id INTEGER PRIMARY KEY, ts REAL, user_text TEXT, reply_text TEXT,
     emotion REAL, salience REAL, embedding TEXT, embed_model TEXT,
-    consolidated INTEGER DEFAULT 0);
+    consolidated INTEGER DEFAULT 0, extracted INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS semantic (
     id INTEGER PRIMARY KEY, ts REAL, kind TEXT, text TEXT UNIQUE,
     emotion REAL, salience REAL, embedding TEXT, embed_model TEXT,
@@ -142,6 +144,10 @@ class MemoryStore:
         self._lock = threading.RLock()
         self.db = sqlite3.connect(self.path, check_same_thread=False)
         self.db.executescript(_SCHEMA)
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(episodic)")}
+        if "extracted" not in cols:  # migrate pre-extraction databases
+            self.db.execute(
+                "ALTER TABLE episodic ADD COLUMN extracted INTEGER DEFAULT 0")
         self.db.commit()
 
     # -- writes ------------------------------------------------------
@@ -177,26 +183,43 @@ class MemoryStore:
             return int(cur.lastrowid)
 
     def add_semantic(self, text: str, kind: str = "fact",
-                     source_id: int | None = None) -> None:
-        text = text.strip()
+                     source_id: int | None = None,
+                     emotion: float | None = None,
+                     salience: float | None = None) -> bool:
+        """Insert a fact/preference. True if new; exact (case-insensitive)
+        duplicates are ignored, so re-extraction is idempotent. A
+        conflicting newer statement is kept alongside the old one with
+        its own timestamp; recall recency favours the newer."""
+        text = " ".join((text or "").split())
         if not text:
-            return
-        emo = emotion_score(text)
-        vec, model = self._vec(text)
-        self._write(
-            "INSERT OR IGNORE INTO semantic (ts,kind,text,emotion,"
-            "salience,embedding,embed_model,source_id)"
-            " VALUES (?,?,?,?,?,?,?,?)",
-            (time.time(), kind, text, emo, 0.4 + 0.6 * emo,
-             vec, model, source_id))
+            return False
+        with self._lock:
+            dup = self.db.execute(
+                "SELECT 1 FROM semantic WHERE lower(text)=lower(?)",
+                (text,)).fetchone()
+            if dup:
+                return False
+            emo = emotion_score(text) if emotion is None else _clamp01(emotion)
+            sal = (0.4 + 0.6 * emo) if salience is None else _clamp01(salience)
+            vec, model = self._vec(text)
+            self._write(
+                "INSERT OR IGNORE INTO semantic (ts,kind,text,emotion,"
+                "salience,embedding,embed_model,source_id)"
+                " VALUES (?,?,?,?,?,?,?,?)",
+                (time.time(), kind, text, emo, sal, vec, model, source_id))
+            return True
 
     def upsert_entity(self, name: str, kind: str = "thing",
                       notes: str = "") -> int:
         with self._lock:
             self._write(
                 "INSERT INTO entity (name,kind,notes,ts) VALUES (?,?,?,?)"
-                " ON CONFLICT(name) DO UPDATE SET kind=excluded.kind,"
-                " notes=excluded.notes, ts=excluded.ts",
+                " ON CONFLICT(name) DO UPDATE SET"
+                " kind=CASE WHEN excluded.kind IN ('','thing')"
+                " THEN entity.kind ELSE excluded.kind END,"
+                " notes=CASE WHEN excluded.notes=''"
+                " THEN entity.notes ELSE excluded.notes END,"
+                " ts=excluded.ts",
                 (name, kind, notes, time.time()))
             row = self.db.execute(
                 "SELECT id FROM entity WHERE name=?", (name,)).fetchone()
@@ -227,12 +250,23 @@ class MemoryStore:
             " (ts,name,steps,embedding,embed_model) VALUES (?,?,?,?,?)",
             (time.time(), name, steps, vec, model))
 
-    def add_prospective(self, text: str, due: float | None = None) -> None:
-        vec, model = self._vec(text)
-        self._write(
-            "INSERT INTO prospective (ts,due,text,embedding,embed_model)"
-            " VALUES (?,?,?,?,?)",
-            (time.time(), due, text, vec, model))
+    def add_prospective(self, text: str,
+                        due: float | None = None) -> bool:
+        text = " ".join((text or "").split())
+        if not text:
+            return False
+        with self._lock:
+            dup = self.db.execute(
+                "SELECT 1 FROM prospective WHERE done=0"
+                " AND lower(text)=lower(?)", (text,)).fetchone()
+            if dup:
+                return False
+            vec, model = self._vec(text)
+            self._write(
+                "INSERT INTO prospective (ts,due,text,embedding,embed_model)"
+                " VALUES (?,?,?,?,?)",
+                (time.time(), due, text, vec, model))
+            return True
 
     # -- recall ------------------------------------------------------
     def recall(self, query: str, top: int = RECALL_TOP,
@@ -344,9 +378,214 @@ class MemoryStore:
                 raise
         return made
 
+    def apply_extraction(self, data: dict,
+                         source_id: int | None = None) -> dict:
+        """Write one extractor result into the derived layers.
+
+        Episodic is the raw, immutable source and is never rewritten
+        here; only its `extracted` flag is set. Returns per-layer
+        counts of new rows."""
+        counts = {"semantic": 0, "entity": 0, "link": 0,
+                  "procedural": 0, "prospective": 0}
+        if not isinstance(data, dict):
+            return counts
+        emo = data.get("emotion")
+        sal = data.get("salience")
+        for item in _items(data.get("semantic")):
+            kind = item.get("kind")
+            if kind not in ("fact", "preference"):
+                kind = "fact"
+            if self.add_semantic(str(item.get("text", ""))[:300], kind=kind,
+                                 source_id=source_id,
+                                 emotion=item.get("emotion", emo),
+                                 salience=item.get("salience", sal)):
+                counts["semantic"] += 1
+        for item in _items(data.get("entities")):
+            name = str(item.get("name", "")).strip()[:80]
+            if name:
+                self.upsert_entity(name,
+                                   kind=str(item.get("kind", "thing"))[:40],
+                                   notes=str(item.get("notes", ""))[:300])
+                counts["entity"] += 1
+        for item in _items(data.get("links")):
+            src = str(item.get("src", "")).strip()[:80]
+            dst = str(item.get("dst", "")).strip()[:80]
+            rel = str(item.get("relation", "")).strip()[:80]
+            if src and dst and rel:
+                self.link_entities(src, dst, rel)
+                counts["link"] += 1
+        for item in _items(data.get("procedural")):
+            name = str(item.get("name", "")).strip()[:80]
+            steps = str(item.get("steps", "")).strip()[:500]
+            if name and steps:
+                self.add_procedural(name, steps)
+                counts["procedural"] += 1
+        for item in _items(data.get("prospective")):
+            if self.add_prospective(str(item.get("text", ""))[:300],
+                                    due=_parse_due(item.get("due"))):
+                counts["prospective"] += 1
+        if source_id is not None:
+            self._write("UPDATE episodic SET extracted=1 WHERE id=?",
+                        (source_id,))
+        return counts
+
     def close(self) -> None:
         with self._lock:
             self.db.close()
+
+
+def _clamp01(value) -> float:
+    try:
+        return max(0.0, min(1.0, float(value)))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _items(value) -> list:
+    return [v for v in value if isinstance(v, dict)][:20] \
+        if isinstance(value, list) else []
+
+
+def _parse_due(value) -> float | None:
+    """Epoch seconds, or an ISO date/datetime string, else None."""
+    if isinstance(value, (int, float)) and value > 0:
+        return float(value)
+    if isinstance(value, str) and value.strip():
+        try:
+            from datetime import datetime
+            return datetime.fromisoformat(
+                value.strip().replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+_EXTRACT_PROMPT = """You extract long-term memories from one conversation turn.
+Return ONLY a JSON object, no prose, with these keys:
+{"semantic":[{"kind":"fact"|"preference","text":"..."}],
+ "entities":[{"name":"...","kind":"person|cat|place|thing","notes":"..."}],
+ "links":[{"src":"...","dst":"...","relation":"..."}],
+ "procedural":[{"name":"...","steps":"..."}],
+ "prospective":[{"text":"...","due":"ISO date or null"}],
+ "emotion":0.0,"salience":0.0}
+Rules: only what the USER stated or clearly implied about themselves,
+their preferences, people/things in their life, how-to knowledge they
+taught, or future reminders/intents. Facts and preferences go in
+semantic (write them as standalone statements, e.g. "User likes
+jasmine tea"). Do not extract the assistant's claims, small talk,
+questions, or anything uncertain. Empty lists when nothing qualifies.
+emotion/salience are 0..1 for the turn."""
+
+
+def extract_endpoint(url: str) -> str:
+    """Accept a server base, a /v1 base, or the full endpoint."""
+    url = url.strip().rstrip("/")
+    if url.endswith("/chat/completions"):
+        return url
+    if url.endswith("/v1"):
+        return url + "/chat/completions"
+    return url + "/v1/chat/completions"
+
+
+def parse_extraction(content: str) -> dict:
+    """Parse the model's JSON, tolerating code fences / surrounding text."""
+    text = (content or "").strip()
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        raise ValueError("extractor returned no JSON object")
+    data = json.loads(text[start:end + 1])
+    if not isinstance(data, dict):
+        raise ValueError("extractor JSON is not an object")
+    return data
+
+
+class MemoryExtractor:
+    """Background LLM extraction; never blocks a reply.
+
+    Turns are queued after the reply/TTS path and extracted on one
+    worker thread against a local OpenAI-compatible endpoint. Off
+    unless MEMORY_EXTRACT_URL and MEMORY_EXTRACT_MODEL are configured
+    (point them at the same llama-server as the brain, or a small
+    model). Failures are logged and the episodic row stays
+    extracted=0; the raw turn is never modified."""
+
+    def __init__(self, store: MemoryStore, url: str, model: str,
+                 api_key: str = "", timeout: float = 60.0,
+                 transport=None, log=print):
+        self.store = store
+        self.endpoint = extract_endpoint(url)
+        self.model = model
+        self.api_key = api_key
+        self.timeout = timeout
+        self.transport = transport or self._http_transport
+        self.log = log
+        self._q: queue.Queue = queue.Queue(maxsize=64)
+        self._thread = threading.Thread(target=self._worker, daemon=True)
+        self._thread.start()
+
+    @classmethod
+    def from_config(cls, store: MemoryStore, config: dict):
+        url = (config.get("MEMORY_EXTRACT_URL") or "").strip()
+        model = (config.get("MEMORY_EXTRACT_MODEL") or "").strip()
+        if not url or not model:
+            return None  # optional, off by default
+        try:
+            timeout = float(config.get("MEMORY_EXTRACT_TIMEOUT") or 60)
+        except ValueError:
+            timeout = 60.0
+        return cls(store, url, model,
+                   api_key=(config.get("MEMORY_EXTRACT_API_KEY") or ""),
+                   timeout=timeout)
+
+    def submit(self, episodic_id: int | None, user_text: str,
+               reply_text: str) -> bool:
+        """Queue one turn; returns False (dropped) if the queue is full."""
+        try:
+            self._q.put_nowait((episodic_id, user_text, reply_text))
+            return True
+        except queue.Full:
+            self.log("memory extract: queue full, turn dropped")
+            return False
+
+    def _worker(self) -> None:
+        while True:
+            episodic_id, user_text, reply_text = self._q.get()
+            try:
+                self.extract_turn(episodic_id, user_text, reply_text)
+            except Exception as exc:  # noqa: BLE001 - log, keep going
+                self.log(f"memory extract failed: {exc}")
+            finally:
+                self._q.task_done()
+
+    def extract_turn(self, episodic_id: int | None, user_text: str,
+                     reply_text: str) -> dict:
+        payload = {
+            "model": self.model,
+            "temperature": 0,
+            "messages": [
+                {"role": "system", "content": _EXTRACT_PROMPT},
+                {"role": "user",
+                 "content": f"User: {user_text}\nAssistant: {reply_text}"},
+            ],
+        }
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        resp = self.transport(self.endpoint, payload, headers, self.timeout)
+        content = resp["choices"][0]["message"]["content"]
+        data = parse_extraction(content)
+        counts = self.store.apply_extraction(data, source_id=episodic_id)
+        self.log(f"memory extract: {counts}")
+        return counts
+
+    @staticmethod
+    def _http_transport(url, payload, headers, timeout):
+        req = urllib.request.Request(
+            url, data=json.dumps(payload).encode(), headers=headers,
+            method="POST")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
 
 
 def default_db_path(explicit: str | None = None) -> str:
