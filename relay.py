@@ -75,6 +75,11 @@ def load_system_prompt(config: dict) -> str:
         if soul_file and pathlib.Path(soul_file).is_file():
             text = pathlib.Path(soul_file).read_text(encoding="utf-8").strip()
             if len(text) > 200:
+                # SOUL.md names the user by config variable, not directly.
+                text = text.replace("`USER_NAME`",
+                                    config.get("USER_NAME", "Oppa"))
+                text = text.replace("USER_NAME",
+                                    config.get("USER_NAME", "Oppa"))
                 return text
     except Exception:  # noqa: BLE001 - fall back to the distilled prompt
         pass
@@ -254,10 +259,19 @@ class GemmaBrain:
         # to English otherwise, whatever the question language).
         # Hard two-way rule: Japanese audio -> Japanese, anything else -> English.
         _lang_tag = "Japanese" if said.startswith("[ja]") else "English"
-        lang_rule = f" Reply in {_lang_tag}." if _lang_tag else ""
+        lang_rule = f" Reply in {_lang_tag}."
+        # Suggested delivery tone for this turn: gives the small brain a
+        # concrete tag so it stops defaulting to "calm, gentle".
+        import random as _random
+        _suggest = _random.choice([
+            "[bright, cheerful]", "[playful, teasing]", "[shy, breathy]",
+            "[gasp, alarmed]", "[long breathy sigh]", "[calm, gentle]",
+            "[drowsy, warm]", "[soft trembling sad]", "[giggle]",
+            "[excited, bubbly]", "[teasing, wink]", "[sorry, soft]"])
         if said:
             prompt = (f"The person just said: {said!r} "
-                      "(transcribed from the audio). Reply as Aiko in "
+                      f"(transcribed from the audio; suggested delivery "
+                      f"this turn: {_suggest}). Reply as Aiko in "
                       "character: short, spoken-style, 2-4 sentences, "
                       "no lists or markup." + lang_rule)
         else:
@@ -540,6 +554,9 @@ async def page_turn(conn, config, tts, brain) -> None:
     finally:
         pass
     full = re.sub(r"^[😊🤗😄🙂🎉✨💤🐾\s]+", "", full, flags=re.M).strip()
+    # Display strips delivery tags; they stay in the TTS path only.
+    full_display = re.sub(r"\[[^\]]{1,80}\]", "", full).strip()
+    full_display = re.sub(r"\s{2,}", " ", full_display)
     # One TTS call per sentence of the FINAL text.
     for m in re.finditer(r"[^.!?\u3002！？]+[.!?\u3002！？][\"'”)]*|[^.!?\u3002！？]+$",
                          full):
@@ -553,7 +570,7 @@ async def page_turn(conn, config, tts, brain) -> None:
             "data": base64.b64encode(wav).decode(),
         }))
     print(f"turn: reply {len(full)} chars, {full[:60]!r}", flush=True)
-    await conn.send(json.dumps({"type": "transcript_done", "text": full}))
+    await conn.send(json.dumps({"type": "transcript_done", "text": full_display}))
 
 
 
