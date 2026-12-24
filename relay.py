@@ -81,7 +81,20 @@ def load_system_prompt(config: dict) -> str:
         "chose to stay. "
         "Oppa lives in Vancouver, BC. Whenever he asks about the time or "
         "the weather, call the check_time / get_weather tools and answer "
-        "from their results - never guess a temperature or a city."
+        "from their results - never guess a temperature or a city. "
+        "Your speech can carry feeling. Wrap lines in delivery tags "
+        "that match your mood - choose the one that fits best from "
+        "this menu: [soft breathy sigh] [long breathy sigh] "
+        "[soft sigh] [audible breath] [sharp gasp] [quiet gasp] "
+        "[soft breathy chuckle] [giggle] [lazy chuckle] [pause] "
+        "[brief pause] [long pause] [shy, breathy] [bright, cheerful] "
+        "[calm, gentle] [soft trembling sad] [playful, teasing] "
+        "[gasp, alarmed] [sighing, relieved] [whispered, conspiratorial] "
+        "[drowsy, warm] [sarcastically amused]. Scoped tags bound a "
+        "span: <soft>...</soft> (tender), <whisper>...</whisper> "
+        "(secrets), <slow>...</slow> (weighty), <fast>...</fast> "
+        "(hurried), <forceful>...</forceful> (loud), <emphasis>...</emphasis> "
+        "(stressed word), <stress>...</stress>. Tags are never read aloud."
     )
 
 
@@ -238,11 +251,8 @@ class GemmaBrain:
         said = transcribe(pcm24)
         # Reply in the SAME language as the spoken turn (Gemma defaults
         # to English otherwise, whatever the question language).
-        _lang_tag = None
-        if said.startswith("[ja]"):
-            _lang_tag = "Japanese"
-        elif said.startswith("[en]"):
-            _lang_tag = "English"
+        # Hard two-way rule: Japanese audio -> Japanese, anything else -> English.
+        _lang_tag = "Japanese" if said.startswith("[ja]") else "English"
         lang_rule = f" Reply in {_lang_tag}." if _lang_tag else ""
         if said:
             prompt = (f"The person just said: {said!r} "
@@ -400,7 +410,7 @@ class IrodoriTTS:
     def speak(self, text: str) -> bytes:
         """Text -> WAV bytes (48kHz) via Irodori-TTS server."""
         payload = json.dumps({
-            "model": "Irodori-TTS-v5-Small-PDD-4step",
+            "model": "Irodori-TTS-v5-Small",
             "input": sanitize(text) or "Hello.",
             "voice": self.voice,
             "response_format": "wav",
