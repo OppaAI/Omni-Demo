@@ -36,6 +36,11 @@ VOICE_DIR = ROOT / "voices"
 MIC_WORKLET = ROOT / "mic-worklet.js"
 VRM_FILE = ROOT / "Aiko.vrm"
 
+try:
+    from memory import MemoryStore
+except Exception:  # noqa: BLE001
+    MemoryStore = None
+
 WS_PATH = "/ws"
 
 MIC_RATE = 24000       # mic-worklet posts 24 kHz mono
@@ -238,9 +243,10 @@ class GemmaBrain:
     thinking is disabled for low latency (measured TTFT ~0.3s cold).
     """
 
-    def __init__(self, base: str, system: str):
+    def __init__(self, base: str, system: str, memory=None):
         self.base = base.rstrip("/")
         self.system = system
+        self.memory = memory
         self.history: list = []
 
     def init(self) -> None:
@@ -268,8 +274,14 @@ class GemmaBrain:
             "[gasp, alarmed]", "[long breathy sigh]", "[calm, gentle]",
             "[drowsy, warm]", "[soft trembling sad]", "[giggle]",
             "[excited, bubbly]", "[teasing, wink]", "[sorry, soft]"])
+        mem_ctx = ""
+        if self.memory is not None and said:
+            try:
+                mem_ctx = self.memory.context_for(said)
+            except Exception:  # noqa: BLE001 - memory never blocks a turn
+                mem_ctx = ""
         if said:
-            prompt = (f"The person just said: {said!r} "
+            prompt = (mem_ctx + f"The person just said: {said!r} "
                       f"(transcribed from the audio; suggested delivery "
                       f"this turn: {_suggest}). Reply as Aiko in "
                       "character: short, spoken-style, 2-4 sentences, "
@@ -400,10 +412,15 @@ class GemmaBrain:
                 result = run_tool(c["name"], args)
                 messages.append({"role": "tool", "tool_call_id": c["id"],
                                  "content": json.dumps(result)})
-        # Rolling history (last 3 turns) so follow-ups keep context.
+        # Working memory: last 7 chunks (Miller 7 +/- 2).
         self.history.append({"role": "user", "content": content})
         self.history.append({"role": "assistant", "content": final_text})
-        self.history = self.history[-6:]
+        self.history = self.history[-14:]
+        if self.memory is not None and final_text:
+            try:
+                self.memory.save_turn(said, final_text)
+            except Exception:  # noqa: BLE001
+                pass
         yield final_text
 
 
@@ -617,9 +634,17 @@ def serve_static(connection: ServerConnection, request, config: dict):
 async def main(host: str, port: int, config: dict) -> None:
     tts = IrodoriTTS(config.get("IRODORI_URL", "http://127.0.0.1:18089"),
                      config.get("IRODORI_VOICE", "rei"))
+    memory = None
+    if MemoryStore is not None and config.get("MEMORY_ENABLED", "1") != "0":
+        try:
+            memory = MemoryStore(config.get("MEMORY_DB", str(ROOT / "memory.db")))
+            print(f"memory ready ({memory.embedder.model})", flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print(f"memory disabled: {exc}", flush=True)
     brain = GemmaBrain(
         config.get("GEMMA_URL", "http://127.0.0.1:18061"),
         config.get("SYSTEM", ""),
+        memory=memory,
     )
     await asyncio.to_thread(brain.init)
     print(f"brain ready ({type(brain).__name__})", flush=True)

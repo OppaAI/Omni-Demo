@@ -6,3 +6,5 @@ logs/
 *.gguf
 voices/
 fbank_lfr_cmvn_feature*.json
+memory.db
+memory.db-*
