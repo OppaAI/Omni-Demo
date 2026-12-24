@@ -14,6 +14,7 @@ import io
 import json
 import os
 import pathlib
+import queue
 import re
 import ssl
 import time
@@ -248,6 +249,20 @@ class GemmaBrain:
         self.system = system
         self.memory = memory
         self.history: list = []
+        # Memory saves run on one background worker so embedding/SQLite
+        # latency never delays the spoken reply.
+        self._save_q: "queue.Queue" = queue.Queue()
+        if memory is not None:
+            threading.Thread(target=self._save_worker,
+                             daemon=True).start()
+
+    def _save_worker(self) -> None:
+        while True:
+            said, final_text = self._save_q.get()
+            try:
+                self.memory.save_turn(said, final_text)
+            except Exception:  # noqa: BLE001 - memory never blocks a turn
+                pass
 
     def init(self) -> None:
         with urllib.request.urlopen(f"{self.base}/health", timeout=15) as resp:
@@ -417,10 +432,7 @@ class GemmaBrain:
         self.history.append({"role": "assistant", "content": final_text})
         self.history = self.history[-14:]
         if self.memory is not None and final_text:
-            try:
-                self.memory.save_turn(said, final_text)
-            except Exception:  # noqa: BLE001
-                pass
+            self._save_q.put((said, final_text))
         yield final_text
 
 

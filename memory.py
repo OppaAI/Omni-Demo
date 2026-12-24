@@ -19,6 +19,7 @@ import math
 import os
 import re
 import sqlite3
+import threading
 import time
 from collections import deque
 from pathlib import Path
@@ -82,14 +83,18 @@ class Embedder:
                 self._client = None
 
     def embed(self, text: str) -> list[float]:
+        return self.embed_with_model(text)[0]
+
+    def embed_with_model(self, text: str) -> tuple[list[float], str]:
+        """Vector plus the backend that actually produced it."""
         if self._client is not None:
             try:
                 result = self._client.embed(
                     [text], model=self.model, input_type="document")
-                return list(result.embeddings[0])
+                return list(result.embeddings[0]), self.model
             except Exception:  # noqa: BLE001 - local fallback per call
                 pass
-        return hash_embedding(text)
+        return hash_embedding(text), "hash-256"
 
 
 _SCHEMA = """
@@ -134,28 +139,42 @@ class MemoryStore:
         self.path = str(path)
         self.embedder = embedder or Embedder()
         self.working = WorkingMemory()
+        self._lock = threading.RLock()
         self.db = sqlite3.connect(self.path, check_same_thread=False)
         self.db.executescript(_SCHEMA)
         self.db.commit()
 
     # -- writes ------------------------------------------------------
-    def _vec(self, text: str) -> str:
-        return json.dumps(self.embedder.embed(text))
+    def _vec(self, text: str) -> tuple[str, str]:
+        vec, model = self.embedder.embed_with_model(text)
+        return json.dumps(vec), model
+
+    def _write(self, sql: str, params: tuple) -> sqlite3.Cursor:
+        """Execute + commit under lock; roll back on error (caller holds
+        the lock, or this acquires it - RLock, so nesting is fine)."""
+        with self._lock:
+            try:
+                cur = self.db.execute(sql, params)
+                self.db.commit()
+                return cur
+            except sqlite3.Error:
+                self.db.rollback()
+                raise
 
     def save_turn(self, user_text: str, reply_text: str,
                   ts: float | None = None) -> int:
         user_text = (user_text or "").strip()
         reply_text = (reply_text or "").strip()
         emo = emotion_score(user_text + " " + reply_text)
-        cur = self.db.execute(
-            "INSERT INTO episodic (ts,user_text,reply_text,emotion,"
-            "salience,embedding,embed_model) VALUES (?,?,?,?,?,?,?)",
-            (ts or time.time(), user_text, reply_text, emo,
-             0.3 + 0.7 * emo, self._vec(user_text + " " + reply_text),
-             self.embedder.model))
-        self.db.commit()
-        self.working.add(user_text, reply_text)
-        return int(cur.lastrowid)
+        vec, model = self._vec(user_text + " " + reply_text)
+        with self._lock:
+            cur = self._write(
+                "INSERT INTO episodic (ts,user_text,reply_text,emotion,"
+                "salience,embedding,embed_model) VALUES (?,?,?,?,?,?,?)",
+                (ts or time.time(), user_text, reply_text, emo,
+                 0.3 + 0.7 * emo, vec, model))
+            self.working.add(user_text, reply_text)
+            return int(cur.lastrowid)
 
     def add_semantic(self, text: str, kind: str = "fact",
                      source_id: int | None = None) -> None:
@@ -163,53 +182,66 @@ class MemoryStore:
         if not text:
             return
         emo = emotion_score(text)
-        self.db.execute(
+        vec, model = self._vec(text)
+        self._write(
             "INSERT OR IGNORE INTO semantic (ts,kind,text,emotion,"
             "salience,embedding,embed_model,source_id)"
             " VALUES (?,?,?,?,?,?,?,?)",
             (time.time(), kind, text, emo, 0.4 + 0.6 * emo,
-             self._vec(text), self.embedder.model, source_id))
-        self.db.commit()
+             vec, model, source_id))
 
     def upsert_entity(self, name: str, kind: str = "thing",
                       notes: str = "") -> int:
-        self.db.execute(
-            "INSERT INTO entity (name,kind,notes,ts) VALUES (?,?,?,?)"
-            " ON CONFLICT(name) DO UPDATE SET kind=excluded.kind,"
-            " notes=excluded.notes, ts=excluded.ts",
-            (name, kind, notes, time.time()))
-        self.db.commit()
-        row = self.db.execute(
-            "SELECT id FROM entity WHERE name=?", (name,)).fetchone()
-        return int(row[0])
+        with self._lock:
+            self._write(
+                "INSERT INTO entity (name,kind,notes,ts) VALUES (?,?,?,?)"
+                " ON CONFLICT(name) DO UPDATE SET kind=excluded.kind,"
+                " notes=excluded.notes, ts=excluded.ts",
+                (name, kind, notes, time.time()))
+            row = self.db.execute(
+                "SELECT id FROM entity WHERE name=?", (name,)).fetchone()
+            return int(row[0])
+
+    def _ensure_entity(self, name: str) -> int:
+        """Create endpoint only if missing; never erase stored details."""
+        with self._lock:
+            self._write(
+                "INSERT OR IGNORE INTO entity (name,kind,notes,ts)"
+                " VALUES (?,?,?,?)", (name, "thing", "", time.time()))
+            row = self.db.execute(
+                "SELECT id FROM entity WHERE name=?", (name,)).fetchone()
+            return int(row[0])
 
     def link_entities(self, src: str, dst: str, relation: str) -> None:
-        a = self.upsert_entity(src)
-        b = self.upsert_entity(dst)
-        self.db.execute(
-            "INSERT OR IGNORE INTO entity_link VALUES (?,?,?)",
-            (a, b, relation))
-        self.db.commit()
+        with self._lock:
+            a = self._ensure_entity(src)
+            b = self._ensure_entity(dst)
+            self._write(
+                "INSERT OR IGNORE INTO entity_link VALUES (?,?,?)",
+                (a, b, relation))
 
     def add_procedural(self, name: str, steps: str) -> None:
-        self.db.execute(
+        vec, model = self._vec(name + " " + steps)
+        self._write(
             "INSERT OR REPLACE INTO procedural"
             " (ts,name,steps,embedding,embed_model) VALUES (?,?,?,?,?)",
-            (time.time(), name, steps, self._vec(name + " " + steps),
-             self.embedder.model))
-        self.db.commit()
+            (time.time(), name, steps, vec, model))
 
     def add_prospective(self, text: str, due: float | None = None) -> None:
-        self.db.execute(
+        vec, model = self._vec(text)
+        self._write(
             "INSERT INTO prospective (ts,due,text,embedding,embed_model)"
             " VALUES (?,?,?,?,?)",
-            (time.time(), due, text, self._vec(text),
-             self.embedder.model))
-        self.db.commit()
+            (time.time(), due, text, vec, model))
 
     # -- recall ------------------------------------------------------
     def recall(self, query: str, top: int = RECALL_TOP,
                now: float | None = None) -> list[dict]:
+        with self._lock:
+            return self._recall(query, top=top, now=now)
+
+    def _recall(self, query: str, top: int = RECALL_TOP,
+                now: float | None = None) -> list[dict]:
         """Score = 0.65 relevance + 0.20 salience + 0.15 recency decay."""
         now = now or time.time()
         qvec = self.embedder.embed(query)
@@ -247,14 +279,14 @@ class MemoryStore:
         for ts, text, emb in self.db.execute(
                 "SELECT ts,text,embedding FROM prospective WHERE done=0"):
             consider("prospective", f"reminder: {text}", ts, 0.6, emb)
-        for name, kind, notes in self.db.execute(
-                "SELECT name,kind,notes FROM entity"):
+        for name, kind, notes, ts in self.db.execute(
+                "SELECT name,kind,notes,ts FROM entity"):
             consider("entity", f"{name} ({kind}) {notes}".strip(),
-                     now, 0.4, json.dumps(hash_embedding(name + " " + notes))
+                     ts, 0.4, json.dumps(hash_embedding(name + " " + notes))
                      if self.embedder.model == "hash-256" else "[]")
 
         scored.sort(key=lambda item: item["score"], reverse=True)
-        return [s for s in scored[:top] if s["relevance"] > 0.05]
+        return [s for s in scored if s["relevance"] > 0.05][:top]
 
     def context_for(self, query: str, top: int = RECALL_TOP) -> str:
         hits = self.recall(query, top=top)
@@ -266,18 +298,24 @@ class MemoryStore:
 
     # -- consolidation ----------------------------------------------
     _FACT_PATTERNS = (
-        (re.compile(r"\bmy name is ([A-Za-z][\w -]{0,40})", re.I),
+        (re.compile(r"\bmy name is ([A-Za-z]+(?:[ '-](?!and\b|but\b)"
+                r"[A-Za-z]+){0,2})", re.I),
          "name", "User's name is {}"),
         (re.compile(r"\bi (?:really )?(?:like|love|prefer) ([^.!?]{2,80})",
                     re.I), "preference", "User likes {}"),
         (re.compile(r"\bi live in ([^.!?]{2,60})", re.I),
          "fact", "User lives in {}"),
-        (re.compile(r"\bremember (?:that )?([^.!?]{3,120})", re.I),
+        (re.compile(r"(?:^|[.!?,]\s*)(?:please\s+|aiko[,\s]+)?"
+                r"remember\s+(?:that\s+)?([^.!?]{3,120})", re.I),
          "fact", "{}"),
     )
 
     def consolidate(self) -> int:
         """Episodic -> semantic: lift simple stated facts/preferences."""
+        with self._lock:
+            return self._consolidate()
+
+    def _consolidate(self) -> int:
         made = 0
         rows = self.db.execute(
             "SELECT id,user_text FROM episodic WHERE consolidated=0"
@@ -285,6 +323,9 @@ class MemoryStore:
         for row_id, user_text in rows:
             text = re.sub(r"^\[[a-z]{2}\]\s*", "", user_text or "")
             for pattern, kind, template in self._FACT_PATTERNS:
+                if "remember" in pattern.pattern and \
+                        text.strip().endswith("?"):
+                    continue  # a question, not a memory request
                 match = pattern.search(text)
                 if match:
                     fact = template.format(match.group(1).strip(" ."))
@@ -293,22 +334,44 @@ class MemoryStore:
                         (fact,)).fetchone()[0]
                     self.add_semantic(fact, kind=kind, source_id=row_id)
                     made += 0 if before else 1
-            self.db.execute(
-                "UPDATE episodic SET consolidated=1 WHERE id=?", (row_id,))
-        self.db.commit()
+            try:
+                self.db.execute(
+                    "UPDATE episodic SET consolidated=1 WHERE id=?",
+                    (row_id,))
+                self.db.commit()
+            except sqlite3.Error:
+                self.db.rollback()
+                raise
         return made
 
     def close(self) -> None:
-        self.db.close()
+        with self._lock:
+            self.db.close()
+
+
+def default_db_path(explicit: str | None = None) -> str:
+    """--db > MEMORY_DB env > MEMORY_DB in .env beside this file
+    (same config the relay reads) > memory.db beside this file."""
+    if explicit:
+        return explicit
+    if os.getenv("MEMORY_DB"):
+        return os.environ["MEMORY_DB"]
+    env_file = Path(__file__).resolve().parent / ".env"
+    if env_file.is_file():
+        for line in env_file.read_text(encoding="utf-8").splitlines():
+            key, sep, value = line.partition("=")
+            if sep and key.strip() == "MEMORY_DB":
+                return value.strip().strip('"').strip("'")
+    return str(Path(__file__).resolve().parent / "memory.db")
 
 
 if __name__ == "__main__":  # nightly consolidation entry point
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--db", default="memory.db")
+    parser.add_argument("--db", default=None)
     parser.add_argument("--consolidate", action="store_true")
     args = parser.parse_args()
-    store = MemoryStore(args.db)
+    store = MemoryStore(default_db_path(args.db))
     if args.consolidate:
         print(f"consolidated: {store.consolidate()} new semantic memories")

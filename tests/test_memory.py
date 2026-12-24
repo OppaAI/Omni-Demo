@@ -4,7 +4,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from memory import MemoryStore, WorkingMemory, emotion_score
+from memory import (MemoryStore, WorkingMemory, default_db_path,
+                    emotion_score)
 
 
 def store(tmp_path):
@@ -52,7 +53,7 @@ def test_consolidate_lifts_facts_once(tmp_path):
     assert mem.consolidate() >= 2
     assert mem.consolidate() == 0
     texts = [r[0] for r in mem.db.execute("SELECT text FROM semantic")]
-    assert any("Jonathan" in t for t in texts)
+    assert "User's name is Jonathan" in texts
     assert any("jasmine tea" in t for t in texts)
 
 
@@ -60,6 +61,31 @@ def test_context_and_emotion(tmp_path):
     mem = store(tmp_path)
     mem.save_turn("I love walking with Louis!", "Me too!")
     assert "Louis" in mem.context_for("walking Louis")
-    assert mem.context_for("quantum chromodynamics lattice") == "" \
-        or "quantum" not in mem.context_for("quantum chromodynamics")
+    assert mem.context_for("quantum chromodynamics lattice") == ""
     assert emotion_score("I love this, thank you!") > emotion_score("ok")
+
+
+def test_link_preserves_entity_details(tmp_path):
+    mem = store(tmp_path)
+    mem.upsert_entity("Louis", kind="cat", notes="black park cat")
+    mem.link_entities("Louis", "park", "lives near")
+    row = mem.db.execute(
+        "SELECT kind,notes FROM entity WHERE name='Louis'").fetchone()
+    assert row == ("cat", "black park cat")
+
+
+def test_consolidate_skips_negated_remember(tmp_path):
+    mem = store(tmp_path)
+    mem.save_turn("I do not remember where I parked", "Oh no.")
+    mem.save_turn("Please remember that my appointment is Monday.",
+                  "Noted.")
+    mem.consolidate()
+    texts = [r[0] for r in mem.db.execute("SELECT text FROM semantic")]
+    assert not any("parked" in t for t in texts)
+    assert any("appointment is Monday" in t for t in texts)
+
+
+def test_default_db_path_env(monkeypatch):
+    monkeypatch.setenv("MEMORY_DB", "personal.db")
+    assert default_db_path() == "personal.db"
+    assert default_db_path("explicit.db") == "explicit.db"
