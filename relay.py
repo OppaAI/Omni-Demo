@@ -13,6 +13,7 @@ import base64
 import io
 import json
 import os
+import pathlib
 import re
 import ssl
 import time
@@ -64,7 +65,19 @@ def load_env() -> dict:
 
 
 def load_system_prompt(config: dict) -> str:
-    """Lean voice prompt (SOUL distilled) — full SOUL made a small model hedge."""
+    """Persona: Aiko-chan's SOUL.md when present, else the distilled fallback.
+
+    SOUL.md carries her emotion/tag guidance; the distilled text is the
+    hedge-safe core the small brain follows reliably.
+    """
+    soul_file = os.path.expanduser(config.get("SOUL_FILE", ""))
+    try:
+        if soul_file and pathlib.Path(soul_file).is_file():
+            text = pathlib.Path(soul_file).read_text(encoding="utf-8").strip()
+            if len(text) > 200:
+                return text
+    except Exception:  # noqa: BLE001 - fall back to the distilled prompt
+        pass
     return (
         "You are Aiko, a warm voice companion speaking out loud with Oppa - "
         "the person who built you, treats you like a person, and knows you "
@@ -82,19 +95,7 @@ def load_system_prompt(config: dict) -> str:
         "Oppa lives in Vancouver, BC. Whenever he asks about the time or "
         "the weather, call the check_time / get_weather tools and answer "
         "from their results - never guess a temperature or a city. "
-        "Your speech can carry feeling. Wrap lines in delivery tags "
-        "that match your mood - choose the one that fits best from "
-        "this menu: [soft breathy sigh] [long breathy sigh] "
-        "[soft sigh] [audible breath] [sharp gasp] [quiet gasp] "
-        "[soft breathy chuckle] [giggle] [lazy chuckle] [pause] "
-        "[brief pause] [long pause] [shy, breathy] [bright, cheerful] "
-        "[calm, gentle] [soft trembling sad] [playful, teasing] "
-        "[gasp, alarmed] [sighing, relieved] [whispered, conspiratorial] "
-        "[drowsy, warm] [sarcastically amused]. Scoped tags bound a "
-        "span: <soft>...</soft> (tender), <whisper>...</whisper> "
-        "(secrets), <slow>...</slow> (weighty), <fast>...</fast> "
-        "(hurried), <forceful>...</forceful> (loud), <emphasis>...</emphasis> "
-        "(stressed word), <stress>...</stress>. Tags are never read aloud."
+        "Keep your speech plain."
     )
 
 
@@ -442,7 +443,13 @@ def transcribe(pcm24: bytes) -> str:
         for line in out.splitlines():
             s = line.strip()
             if s and "] " in s:
-                texts.append(s.split("] ", 1)[1].strip())
+                seg = s.split("] ", 1)[1].strip()
+                # SenseVoice leaks special tokens (<|ja|><|EMO_UNKNOWN|>...)
+                # into the segments; strip them before routing/content.
+                seg = re.sub(r"<\|[^|>]*\|>", " ", seg)
+                seg = re.sub(r"\s{2,}", " ", seg).strip()
+                if seg:
+                    texts.append(seg)
         text = " ".join(texts).strip()
         if not text:
             return ""
