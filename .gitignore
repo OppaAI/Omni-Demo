@@ -5,3 +5,4 @@ logs/
 *.onnx
 *.gguf
 voices/
+fbank_lfr_cmvn_feature*.json
