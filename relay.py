@@ -433,10 +433,16 @@ def transcribe(pcm24: bytes) -> str:
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
             tmp.write(wav16)
             path = tmp.name
+        # cwd must be OUTSIDE the repo: sense-voice drops its fbank
+        # feature dump (fbank_lfr_cmvn_feature.json) into cwd.
+        import os as _os
+        _wd = _os.path.expanduser("~/.cache/aiko-asr")
+        _os.makedirs(_wd, exist_ok=True)
         try:
             out = subprocess.run(
-                [SENSEVOICE_BIN, "-m", SENSEVOICE_MODEL, path],
-                capture_output=True, timeout=120).stdout.decode("utf-8", "replace")
+                    [SENSEVOICE_BIN, "-m", SENSEVOICE_MODEL, path],
+                    capture_output=True, timeout=120,
+                    cwd=_wd).stdout.decode("utf-8", "replace")
         finally:
             os.unlink(path)
         texts = []
