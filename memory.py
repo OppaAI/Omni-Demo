@@ -9,6 +9,12 @@ Embeddings: voyage-4-nano when the optional `voyageai` package and
 VOYAGE_API_KEY are present, else a local hashing embedding (token +
 character n-grams). No heavy dependency is required and nothing
 leaves the machine in the default path. Storage is one SQLite file.
+
+Recall follows the Aiko-chan shape, kept light: three candidate
+passes (vector KNN, FTS5/BM25 keyword, entity-graph spreading) fused
+with reciprocal-rank fusion, plus salience/recency, then a temporal
+rerank that pulls strong candidates newest-first. No cross-encoder
+is required; an optional reranker callable can be injected.
 """
 
 from __future__ import annotations
@@ -28,8 +34,18 @@ from pathlib import Path
 
 WORKING_CHUNKS = 7          # Miller 7 +/- 2
 RECALL_TOP = 5
+RRF_K = 60                  # reciprocal-rank fusion constant
+_GRAPH_WEIGHT = 1.2         # entity-graph pass weight in the fusion
 _HASH_DIM = 256
+_STOPWORDS = frozenset(
+    "a an and are as at be by do does for from how i in is it me my "
+    "of on or that the to was what when where who why with you your "
+    "remember recall tell".split())
 _TOKEN = re.compile(r"[a-z0-9]+|[\u3040-\u30ff\u4e00-\u9fff]")
+# FTS5's default unicode61 tokenizer keeps accented words and CJK
+# runs whole; query terms must be cut the same way to match the index.
+_FTS_TOKEN = re.compile(r"[^\W_]+", re.UNICODE)
+_CJK = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
 
 _EMOTION_WORDS = (
     "love", "happy", "sad", "angry", "scared", "excited", "tired",
@@ -49,6 +65,22 @@ def emotion_score(text: str) -> float:
 
 def _tokens(text: str) -> list[str]:
     return _TOKEN.findall((text or "").lower())
+
+
+def _fts_tokens(text: str) -> list[str]:
+    return _FTS_TOKEN.findall((text or "").lower())
+
+
+def _mentions_name(text: str, name: str) -> bool:
+    """Whole-name mention (casefolded inputs): 'Ann' does not match
+    'planning', 'New York' does not match 'new recipe'. CJK names have
+    no word boundaries, so they match as substrings."""
+    if not name:
+        return False
+    if _CJK.search(name):
+        return name in text
+    return re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)",
+                     text) is not None
 
 
 def hash_embedding(text: str, dim: int = _HASH_DIM) -> list[float]:
@@ -137,9 +169,13 @@ class WorkingMemory:
 
 
 class MemoryStore:
-    def __init__(self, path: str | Path, embedder: Embedder | None = None):
+    def __init__(self, path: str | Path, embedder: Embedder | None = None,
+                 reranker=None):
         self.path = str(path)
         self.embedder = embedder or Embedder()
+        # Optional cross-encoder-style hook: reranker(query, hits) -> hits.
+        # None by default; recall never requires it.
+        self.reranker = reranker
         self.working = WorkingMemory()
         self._lock = threading.RLock()
         self.db = sqlite3.connect(self.path, check_same_thread=False)
@@ -148,7 +184,85 @@ class MemoryStore:
         if "extracted" not in cols:  # migrate pre-extraction databases
             self.db.execute(
                 "ALTER TABLE episodic ADD COLUMN extracted INTEGER DEFAULT 0")
+        self.db.commit()  # index rollback must not undo the migration
+        self._fts = self._init_fts()
         self.db.commit()
+
+    # -- FTS5 keyword index -------------------------------------------
+    def _init_fts(self) -> bool:
+        """Create the FTS5 index and reconcile it with the source rows.
+
+        A nonempty index is not proof of a complete one: an earlier
+        failed index write leaves gaps. Compare indexed text against
+        the source rows and rebuild on any mismatch. Any failure
+        (no FTS5, disk full during backfill) returns False so recall
+        uses the lexical fallback instead of losing memory entirely."""
+        try:
+            self.db.execute(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts"
+                " USING fts5(layer UNINDEXED, ref_id UNINDEXED, text)")
+            indexed = {(layer, int(ref_id)): text
+                       for layer, ref_id, text in self.db.execute(
+                           "SELECT layer,ref_id,text FROM memories_fts")}
+            wanted = {(layer, int(ref_id)): text
+                      for layer, ref_id, text in self._all_texts()}
+            if indexed != wanted:
+                self.db.execute("DELETE FROM memories_fts")
+                self.db.executemany(
+                    "INSERT INTO memories_fts (layer,ref_id,text)"
+                    " VALUES (?,?,?)",
+                    [(layer, ref_id, text)
+                     for (layer, ref_id), text in wanted.items()])
+        except sqlite3.Error:
+            self.db.rollback()
+            return False  # lexical fallback; source rows stay readable
+        return True
+
+    def _all_texts(self):
+        for row_id, user, reply in self.db.execute(
+                "SELECT id,user_text,reply_text FROM episodic"):
+            yield "episodic", row_id, f"{user} {reply}"
+        for row_id, text in self.db.execute(
+                "SELECT id,text FROM semantic"):
+            yield "semantic", row_id, text
+        for row_id, name, notes in self.db.execute(
+                "SELECT id,name,notes FROM entity"):
+            yield "entity", row_id, f"{name} {notes}"
+        for row_id, name, steps in self.db.execute(
+                "SELECT id,name,steps FROM procedural"):
+            yield "procedural", row_id, f"{name} {steps}"
+        for row_id, text in self.db.execute(
+                "SELECT id,text FROM prospective WHERE done=0"):
+            yield "prospective", row_id, text
+
+    def _fts_upsert(self, layer: str, ref_id: int, text: str) -> None:
+        """Keep the keyword index in step with a write (lock held)."""
+        if not getattr(self, "_fts", False):
+            return
+        try:
+            self.db.execute(
+                "DELETE FROM memories_fts WHERE layer=? AND ref_id=?",
+                (layer, ref_id))
+            self.db.execute(
+                "INSERT INTO memories_fts (layer,ref_id,text)"
+                " VALUES (?,?,?)", (layer, ref_id, text))
+            self.db.commit()
+        except sqlite3.Error:
+            self.db.rollback()
+            self._fts = False  # never let the index break a write
+
+    def _fts_delete(self, layer: str, ref_id: int) -> None:
+        """Guarded index cleanup, same contract as _fts_upsert."""
+        if not getattr(self, "_fts", False):
+            return
+        try:
+            self.db.execute(
+                "DELETE FROM memories_fts WHERE layer=? AND ref_id=?",
+                (layer, ref_id))
+            self.db.commit()
+        except sqlite3.Error:
+            self.db.rollback()
+            self._fts = False  # never let the index break a write
 
     # -- writes ------------------------------------------------------
     def _vec(self, text: str) -> tuple[str, str]:
@@ -179,8 +293,11 @@ class MemoryStore:
                 "salience,embedding,embed_model) VALUES (?,?,?,?,?,?,?)",
                 (ts or time.time(), user_text, reply_text, emo,
                  0.3 + 0.7 * emo, vec, model))
+            row_id = int(cur.lastrowid)
+            self._fts_upsert("episodic", row_id,
+                             f"{user_text} {reply_text}")
             self.working.add(user_text, reply_text)
-            return int(cur.lastrowid)
+            return row_id
 
     def add_semantic(self, text: str, kind: str = "fact",
                      source_id: int | None = None,
@@ -201,38 +318,74 @@ class MemoryStore:
             if any(r[0].casefold() == folded for r in
                    self.db.execute("SELECT text FROM semantic")):
                 return False
-            self._write(
+            cur = self._write(
                 "INSERT OR IGNORE INTO semantic (ts,kind,text,emotion,"
                 "salience,embedding,embed_model,source_id)"
                 " VALUES (?,?,?,?,?,?,?,?)",
                 (time.time(), kind, text, emo, sal, vec, model, source_id))
+            if cur.rowcount <= 0:
+                # Another store inserted it after our duplicate check;
+                # lastrowid would point at an unrelated row. Do not
+                # index under it, and report not-new.
+                return False
+            self._fts_upsert("semantic", int(cur.lastrowid), text)
             return True
+
+    def _entity_write(self, sql: str, params: tuple, name: str) -> int:
+        """Entity write + FTS refresh in one database transaction.
+
+        BEGIN IMMEDIATE takes the write lock before reading the stored
+        notes back, so another store cannot commit newer notes between
+        our read and our index refresh and leave FTS describing stale
+        text. The index update runs under a savepoint: if it fails,
+        the entity write still commits and FTS disables itself."""
+        with self._lock:
+            self.db.commit()  # BEGIN IMMEDIATE needs no open transaction
+            try:
+                self.db.execute("BEGIN IMMEDIATE")
+                self.db.execute(sql, params)
+                row = self.db.execute(
+                    "SELECT id,notes FROM entity WHERE name=?",
+                    (name,)).fetchone()
+                if getattr(self, "_fts", False):
+                    try:
+                        self.db.execute("SAVEPOINT fts_entity")
+                        self.db.execute(
+                            "DELETE FROM memories_fts"
+                            " WHERE layer='entity' AND ref_id=?",
+                            (int(row[0]),))
+                        self.db.execute(
+                            "INSERT INTO memories_fts (layer,ref_id,text)"
+                            " VALUES ('entity',?,?)",
+                            (int(row[0]), f"{name} {row[1]}"))
+                        self.db.execute("RELEASE fts_entity")
+                    except sqlite3.Error:
+                        self.db.execute("ROLLBACK TO fts_entity")
+                        self.db.execute("RELEASE fts_entity")
+                        self._fts = False
+                self.db.commit()
+            except sqlite3.Error:
+                self.db.rollback()
+                raise
+            return int(row[0])
 
     def upsert_entity(self, name: str, kind: str = "thing",
                       notes: str = "") -> int:
-        with self._lock:
-            self._write(
-                "INSERT INTO entity (name,kind,notes,ts) VALUES (?,?,?,?)"
-                " ON CONFLICT(name) DO UPDATE SET"
-                " kind=CASE WHEN excluded.kind IN ('','thing')"
-                " THEN entity.kind ELSE excluded.kind END,"
-                " notes=CASE WHEN excluded.notes=''"
-                " THEN entity.notes ELSE excluded.notes END,"
-                " ts=excluded.ts",
-                (name, kind, notes, time.time()))
-            row = self.db.execute(
-                "SELECT id FROM entity WHERE name=?", (name,)).fetchone()
-            return int(row[0])
+        return self._entity_write(
+            "INSERT INTO entity (name,kind,notes,ts) VALUES (?,?,?,?)"
+            " ON CONFLICT(name) DO UPDATE SET"
+            " kind=CASE WHEN excluded.kind IN ('','thing')"
+            " THEN entity.kind ELSE excluded.kind END,"
+            " notes=CASE WHEN excluded.notes=''"
+            " THEN entity.notes ELSE excluded.notes END,"
+            " ts=excluded.ts",
+            (name, kind, notes, time.time()), name)
 
     def _ensure_entity(self, name: str) -> int:
         """Create endpoint only if missing; never erase stored details."""
-        with self._lock:
-            self._write(
-                "INSERT OR IGNORE INTO entity (name,kind,notes,ts)"
-                " VALUES (?,?,?,?)", (name, "thing", "", time.time()))
-            row = self.db.execute(
-                "SELECT id FROM entity WHERE name=?", (name,)).fetchone()
-            return int(row[0])
+        return self._entity_write(
+            "INSERT OR IGNORE INTO entity (name,kind,notes,ts)"
+            " VALUES (?,?,?,?)", (name, "thing", "", time.time()), name)
 
     def link_entities(self, src: str, dst: str, relation: str) -> bool:
         with self._lock:
@@ -247,14 +400,21 @@ class MemoryStore:
         """Insert or replace a skill; True only if the name is new."""
         vec, model = self._vec(name + " " + steps)
         with self._lock:
-            is_new = self.db.execute(
-                "SELECT 1 FROM procedural WHERE name=?",
-                (name,)).fetchone() is None
-            self._write(
+            old = self.db.execute(
+                "SELECT id FROM procedural WHERE name=?",
+                (name,)).fetchone()
+            cur = self._write(
                 "INSERT OR REPLACE INTO procedural"
                 " (ts,name,steps,embedding,embed_model) VALUES (?,?,?,?,?)",
                 (time.time(), name, steps, vec, model))
-            return is_new
+            if old and int(old[0]) != int(cur.lastrowid or 0):
+                # Guarded: cleanup failure must not fail the committed
+                # replacement (extraction would skip remaining items).
+                self._fts_delete("procedural", int(old[0]))
+            if cur.lastrowid:
+                self._fts_upsert("procedural", int(cur.lastrowid),
+                                 f"{name} {steps}")
+            return old is None
 
     def add_prospective(self, text: str,
                         due: float | None = None) -> bool:
@@ -267,10 +427,12 @@ class MemoryStore:
             if any(r[0].casefold() == folded for r in self.db.execute(
                     "SELECT text FROM prospective WHERE done=0")):
                 return False
-            self._write(
+            cur = self._write(
                 "INSERT INTO prospective (ts,due,text,embedding,embed_model)"
                 " VALUES (?,?,?,?,?)",
                 (time.time(), due, text, vec, model))
+            if cur.lastrowid:
+                self._fts_upsert("prospective", int(cur.lastrowid), text)
             return True
 
     # -- recall ------------------------------------------------------
@@ -279,53 +441,198 @@ class MemoryStore:
         with self._lock:
             return self._recall(query, top=top, now=now)
 
-    def _recall(self, query: str, top: int = RECALL_TOP,
-                now: float | None = None) -> list[dict]:
-        """Score = 0.65 relevance + 0.20 salience + 0.15 recency decay."""
-        now = now or time.time()
+    def _candidates(self) -> dict:
+        """Every recallable row keyed by (layer, id)."""
+        cand: dict = {}
+
+        def add(layer, row_id, text, ts, salience, embedding):
+            cand[(layer, int(row_id))] = {
+                "layer": layer, "id": int(row_id), "text": text,
+                "ts": ts or 0.0, "salience": salience,
+                "embedding": embedding, "passes": {}}
+
+        for row_id, ts, user, reply, sal, emb in self.db.execute(
+                "SELECT id,ts,user_text,reply_text,salience,embedding"
+                " FROM episodic"):
+            add("episodic", row_id,
+                f"User said: {user} Aiko replied: {reply}",
+                ts, sal or 0.3, emb)
+        for row_id, ts, kind, text, sal, emb in self.db.execute(
+                "SELECT id,ts,kind,text,salience,embedding FROM semantic"):
+            add("semantic", row_id, f"{kind}: {text}", ts, sal or 0.4, emb)
+        for row_id, ts, name, steps, emb in self.db.execute(
+                "SELECT id,ts,name,steps,embedding FROM procedural"):
+            add("procedural", row_id, f"skill {name}: {steps}",
+                ts, 0.5, emb)
+        for row_id, ts, text, emb in self.db.execute(
+                "SELECT id,ts,text,embedding FROM prospective"
+                " WHERE done=0"):
+            add("prospective", row_id, f"reminder: {text}", ts, 0.6, emb)
+        for row_id, name, kind, notes, ts in self.db.execute(
+                "SELECT id,name,kind,notes,ts FROM entity"):
+            add("entity", row_id, f"{name} ({kind}) {notes}".strip(),
+                ts, 0.4,
+                json.dumps(hash_embedding(name + " " + notes))
+                if self.embedder.model == "hash-256" else "[]")
+        return cand
+
+    def _vector_pass(self, cand: dict, query: str) -> None:
         qvec = self.embedder.embed(query)
         qtoks = set(_tokens(query))
-        scored: list[dict] = []
-
-        def consider(layer: str, text: str, ts: float, salience: float,
-                     embedding: str) -> None:
+        ranked = []
+        for item in cand.values():
             try:
-                vec = json.loads(embedding or "[]")
+                vec = json.loads(item["embedding"] or "[]")
             except json.JSONDecodeError:
                 vec = []
             rel = _cosine(qvec, vec)
             if rel == 0.0 and qtoks:  # embedder changed: lexical fallback
-                toks = set(_tokens(text))
+                toks = set(_tokens(item["text"]))
                 rel = len(qtoks & toks) / max(len(qtoks | toks), 1)
-            age_days = max((now - (ts or now)) / 86400.0, 0.0)
+            item["relevance"] = rel
+            if rel > 0.05:
+                ranked.append(item)
+        ranked.sort(key=lambda i: i["relevance"], reverse=True)
+        for rank, item in enumerate(ranked):
+            item["passes"]["vector"] = rank
+
+    def _fts_pass(self, cand: dict, query: str) -> None:
+        # Query terms cut like the index tokenizer (unicode61), so
+        # Japanese runs and accented words can match; the lexical
+        # fallback keeps the embedding tokenizer on both sides.
+        cut = _fts_tokens if self._fts else _tokens
+        toks = [t for t in dict.fromkeys(cut(query))
+                if t not in _STOPWORDS]
+        if not toks:
+            return
+        ranked = []
+        if self._fts:
+            match = " OR ".join(f'"{t}"' for t in toks)
+            try:
+                rows = self.db.execute(
+                    "SELECT layer,ref_id,bm25(memories_fts)"
+                    " FROM memories_fts WHERE memories_fts MATCH ?"
+                    " ORDER BY bm25(memories_fts) LIMIT 50",
+                    (match,)).fetchall()
+            except sqlite3.Error:
+                rows = []
+            for layer, ref_id, _score in rows:  # BM25: lower is better
+                item = cand.get((layer, int(ref_id)))
+                if item is not None:
+                    ranked.append(item)
+        else:  # no FTS5 in this SQLite: token-overlap fallback
+            qtoks = set(toks)
+            scored = [(len(qtoks & set(_tokens(i["text"]))), i)
+                      for i in cand.values()]
+            ranked = [i for hits, i in sorted(
+                scored, key=lambda p: p[0], reverse=True) if hits]
+        for rank, item in enumerate(ranked):
+            item["passes"]["fts"] = rank
+            item["relevance"] = max(item.get("relevance", 0.0), 0.5)
+
+    def _graph_pass(self, cand: dict, query: str) -> None:
+        """Entity-graph spreading: entities named in the query activate
+        their linked neighbours (decay per hop), and memories that
+        mention an activated entity inherit its activation."""
+        entities = {row_id: name for row_id, name in self.db.execute(
+            "SELECT id,name FROM entity")}
+        if not entities:
+            return
+        qlow = (query or "").casefold()
+        activation: dict[int, float] = {}
+        for row_id, name in entities.items():
+            folded = (name or "").casefold()
+            if folded and _mentions_name(qlow, folded):
+                activation[int(row_id)] = 1.0
+        if not activation:
+            return
+        neighbours: dict[int, set] = {}
+        for src, dst in self.db.execute(
+                "SELECT src,dst FROM entity_link"):
+            neighbours.setdefault(int(src), set()).add(int(dst))
+            neighbours.setdefault(int(dst), set()).add(int(src))
+        frontier = dict(activation)
+        for _hop in range(2):  # spread two hops, halving each time
+            nxt: dict[int, float] = {}
+            for node, act in frontier.items():
+                for nb in neighbours.get(node, ()):
+                    spread = act * 0.5
+                    if spread > activation.get(nb, 0.0):
+                        activation[nb] = spread
+                        nxt[nb] = spread
+            frontier = nxt
+            if not frontier:
+                break
+        # Rank: entity rows by activation; other layers by the best
+        # activated entity they mention.
+        names = {row_id: (name or "").casefold()
+                 for row_id, name in entities.items() if name}
+        scored = []
+        for item in cand.values():
+            if item["layer"] == "entity":
+                act = activation.get(item["id"], 0.0)
+            else:
+                text = item["text"].casefold()
+                act = max((a for row_id, a in activation.items()
+                           if names.get(row_id)
+                           and _mentions_name(text, names[row_id])),
+                          default=0.0)
+            if act > 0:
+                scored.append((act, item))
+        scored.sort(key=lambda p: p[0], reverse=True)
+        for rank, (act, item) in enumerate(scored):
+            item["passes"]["graph"] = rank
+            item["relevance"] = max(item.get("relevance", 0.0),
+                                    0.5 * act)
+
+    def _recall(self, query: str, top: int = RECALL_TOP,
+                now: float | None = None) -> list[dict]:
+        """Vector + FTS5 + entity-graph passes, RRF-fused, then a
+        temporal rerank (strong candidates newest-first)."""
+        now = now or time.time()
+        cand = self._candidates()
+        if not cand:
+            return []
+        self._vector_pass(cand, query)
+        self._fts_pass(cand, query)
+        self._graph_pass(cand, query)
+        weights = {"vector": 1.0, "fts": 1.0, "graph": _GRAPH_WEIGHT}
+        hits = []
+        for item in cand.values():
+            if not item["passes"]:
+                continue
+            rrf = sum(weights[p] / (RRF_K + rank)
+                      for p, rank in item["passes"].items())
+            age_days = max((now - (item["ts"] or now)) / 86400.0, 0.0)
             recency = math.exp(-age_days / 30.0)
-            score = 0.65 * rel + 0.20 * salience + 0.15 * recency
-            scored.append({"layer": layer, "text": text,
-                           "score": round(score, 4),
-                           "relevance": round(rel, 4)})
-
-        for ts, user, reply, sal, emb in self.db.execute(
-                "SELECT ts,user_text,reply_text,salience,embedding"
-                " FROM episodic"):
-            consider("episodic", f"User said: {user} Aiko replied: {reply}",
-                     ts, sal or 0.3, emb)
-        for ts, kind, text, sal, emb in self.db.execute(
-                "SELECT ts,kind,text,salience,embedding FROM semantic"):
-            consider("semantic", f"{kind}: {text}", ts, sal or 0.4, emb)
-        for ts, name, steps, emb in self.db.execute(
-                "SELECT ts,name,steps,embedding FROM procedural"):
-            consider("procedural", f"skill {name}: {steps}", ts, 0.5, emb)
-        for ts, text, emb in self.db.execute(
-                "SELECT ts,text,embedding FROM prospective WHERE done=0"):
-            consider("prospective", f"reminder: {text}", ts, 0.6, emb)
-        for name, kind, notes, ts in self.db.execute(
-                "SELECT name,kind,notes,ts FROM entity"):
-            consider("entity", f"{name} ({kind}) {notes}".strip(),
-                     ts, 0.4, json.dumps(hash_embedding(name + " " + notes))
-                     if self.embedder.model == "hash-256" else "[]")
-
-        scored.sort(key=lambda item: item["score"], reverse=True)
-        return [s for s in scored if s["relevance"] > 0.05][:top]
+            score = rrf + 0.002 * item["salience"] + 0.002 * recency
+            hits.append({"layer": item["layer"], "text": item["text"],
+                         "ts": item["ts"], "score": round(score, 6),
+                         "relevance": round(item.get("relevance", 0.0), 4),
+                         "passes": sorted(item["passes"])})
+        hits.sort(key=lambda h: h["score"], reverse=True)
+        if hits:  # temporal rerank: strong hits newest-first
+            # No shortlist cut before this: a candidate past any fixed
+            # cut can still clear the 0.8x threshold and belong in the
+            # newest-first strong group.
+            threshold = 0.8 * hits[0]["score"]
+            strong = sorted((h for h in hits if h["score"] >= threshold),
+                            key=lambda h: h["ts"], reverse=True)
+            weak = [h for h in hits if h["score"] < threshold]
+            hits = strong + weak
+        hits = hits[:top]
+        if self.reranker is not None:  # optional cross-encoder hook
+            try:
+                # Copies, so a hook that mutates then raises cannot
+                # corrupt the hits recall falls back to.
+                reranked = self.reranker(
+                    query, [{**h, "passes": list(h["passes"])}
+                            for h in hits])
+                if isinstance(reranked, list) and reranked:
+                    hits = reranked[:top]
+            except Exception:  # noqa: BLE001 - rerank must not break recall
+                pass
+        return hits
 
     def context_for(self, query: str, top: int = RECALL_TOP) -> str:
         hits = self.recall(query, top=top)

@@ -180,3 +180,126 @@ def test_extraction_off_by_default_and_endpoint_forms(tmp_path):
         "http://h:1/v1/chat/completions"
     assert parse_extraction('```json\n{"semantic": []}\n```') == \
         {"semantic": []}
+
+
+# -- Aiko-chan recall shape: FTS5 + graph + RRF + temporal ----------
+def test_fts_keyword_pass_finds_exact_term(tmp_path):
+    mem = store(tmp_path)
+    mem.add_semantic("User keeps a xylophone in the spare room")
+    mem.add_semantic("User likes jasmine tea", kind="preference")
+    hits = mem.recall("xylophone")
+    assert hits and "xylophone" in hits[0]["text"]
+    assert "fts" in hits[0]["passes"]
+
+
+def test_graph_spreading_reaches_linked_entity(tmp_path):
+    mem = store(tmp_path)
+    mem.upsert_entity("Louis", kind="cat", notes="black cat")
+    mem.upsert_entity("riverside", kind="place", notes="quiet bench")
+    mem.link_entities("Louis", "riverside", "hangs out at")
+    mem.add_semantic("The riverside bench is green")
+    hits = mem.recall("Louis")
+    graph_hits = [h for h in hits if "graph" in h["passes"]]
+    assert any("riverside" in h["text"] for h in graph_hits)
+
+
+def test_rrf_fusion_ranks_multi_pass_hit_first(tmp_path):
+    mem = store(tmp_path)
+    mem.upsert_entity("Louis", kind="cat", notes="black park cat")
+    mem.add_semantic("Louis the black cat sleeps in the park")
+    mem.add_semantic("The park gate opens at dawn")
+    hits = mem.recall("Louis black cat park")
+    assert hits and len(hits[0]["passes"]) >= 2
+    assert "Louis" in hits[0]["text"]
+
+
+def test_temporal_rerank_newest_strong_hit_first(tmp_path):
+    mem = store(tmp_path)
+    mem.add_semantic("User drinks coffee in the morning")
+    mem.add_semantic("User drinks tea in the morning")
+    now = time.time()
+    mem.db.execute(
+        "UPDATE semantic SET ts=? WHERE text LIKE '%coffee%'",
+        (now - 86400 * 60,))
+    mem.db.execute(
+        "UPDATE semantic SET ts=? WHERE text LIKE '%tea%'", (now,))
+    mem.db.commit()
+    hits = mem.recall("morning drink", now=now)
+    assert hits and "tea" in hits[0]["text"]
+
+
+def test_fts_backfill_for_pre_fts_database(tmp_path):
+    mem = store(tmp_path)
+    if not mem._fts:  # SQLite without FTS5: lexical fallback covers it
+        return
+    mem.add_semantic("User keeps a xylophone in the spare room")
+    mem.db.execute("DELETE FROM memories_fts")
+    mem.db.commit()
+    mem.close()
+    reopened = MemoryStore(tmp_path / "memory.db")
+    hits = reopened.recall("xylophone")
+    assert hits and "fts" in hits[0]["passes"]
+
+
+def test_optional_reranker_hook(tmp_path):
+    mem = MemoryStore(tmp_path / "memory.db",
+                      reranker=lambda _q, hits: list(reversed(hits)))
+    mem.add_semantic("User likes jasmine tea", kind="preference")
+    mem.add_semantic("User likes green tea", kind="preference")
+    plain = MemoryStore(tmp_path / "memory.db").recall("tea")
+    reranked = mem.recall("tea")
+    assert [h["text"] for h in reranked] == \
+        [h["text"] for h in reversed(plain)]
+
+
+def test_fts_reopen_repairs_incomplete_index(tmp_path):
+    mem = store(tmp_path)
+    if not mem._fts:
+        return
+    mem.add_semantic("User drinks tea")
+    mem.add_semantic("User keeps a xylophone")
+    # Simulate a failed index write: base row kept, index entry gone,
+    # index still nonempty so an empty-only backfill would skip repair.
+    mem.db.execute(
+        "DELETE FROM memories_fts WHERE text LIKE '%xylophone%'")
+    mem.db.commit()
+    mem.close()
+    reopened = MemoryStore(tmp_path / "memory.db")
+    hits = reopened.recall("xylophone")
+    assert hits and "fts" in hits[0]["passes"]
+
+
+def test_fts_query_tokens_match_index_tokenizer(tmp_path):
+    mem = store(tmp_path)
+    if not mem._fts:
+        return
+    mem.add_semantic("User studies 日本語 every morning")
+    mem.add_semantic("User drinks café au lait")
+    hits = mem.recall("日本語")
+    assert hits and "fts" in hits[0]["passes"]
+    hits = mem.recall("café")
+    assert hits and "fts" in hits[0]["passes"]
+
+
+def test_graph_needs_whole_entity_name(tmp_path):
+    mem = store(tmp_path)
+    mem.upsert_entity("Ann", kind="person", notes="gardener")
+    mem.upsert_entity("New York", kind="place", notes="big city")
+    mem.add_semantic("The annual budget planning is done")
+    mem.add_semantic("A new recipe for soup")
+    for query in ("planning", "new recipe"):
+        graph = [h for h in mem.recall(query) if "graph" in h["passes"]]
+        assert not graph, (query, graph)
+    hits = mem.recall("Ann")
+    assert any("graph" in h["passes"] and "Ann" in h["text"]
+               for h in hits)
+
+
+def test_reranker_mutation_then_raise_keeps_hits(tmp_path):
+    def bad_hook(_query, hits):
+        hits[0]["text"] = "corrupted"
+        raise RuntimeError("hook failed")
+    mem = MemoryStore(tmp_path / "memory.db", reranker=bad_hook)
+    mem.add_semantic("User likes jasmine tea", kind="preference")
+    hits = mem.recall("jasmine tea")
+    assert hits and "jasmine" in hits[0]["text"]

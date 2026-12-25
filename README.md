@@ -89,9 +89,13 @@ Open http://localhost:8092, hold the mic button, talk, release.
 
 `memory.py` adds local layered memory (SQLite `memory.db`, gitignored):
 working (last 7 chunks), episodic, semantic (facts/preferences), entity
-graph, procedural (skills), prospective (reminders). Recall scores
-relevance + emotion/salience + recency decay, top 5 injected before the
-brain replies; each turn is saved after the reply. Embeddings use
+graph, procedural (skills), prospective (reminders). Recall follows
+the Aiko-chan shape, kept light: vector + FTS5/BM25 keyword +
+entity-graph spreading passes fused with reciprocal-rank fusion (plus
+emotion/salience and recency), then a temporal rerank that pulls
+strong hits newest-first; top 5 injected before the brain replies,
+each turn saved after the reply. No cross-encoder is required (an
+optional reranker callable can be injected into `MemoryStore`). Embeddings use
 voyage-4-nano when `voyageai` + `VOYAGE_API_KEY` are present, else a
 local hashing embedding (stdlib only, nothing leaves the machine).
 Disable with `MEMORY_ENABLED=0`, move with `MEMORY_DB=path` in `.env`.
