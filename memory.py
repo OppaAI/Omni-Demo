@@ -42,6 +42,10 @@ _STOPWORDS = frozenset(
     "of on or that the to was what when where who why with you your "
     "remember recall tell".split())
 _TOKEN = re.compile(r"[a-z0-9]+|[\u3040-\u30ff\u4e00-\u9fff]")
+# FTS5's default unicode61 tokenizer keeps accented words and CJK
+# runs whole; query terms must be cut the same way to match the index.
+_FTS_TOKEN = re.compile(r"[^\W_]+", re.UNICODE)
+_CJK = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
 
 _EMOTION_WORDS = (
     "love", "happy", "sad", "angry", "scared", "excited", "tired",
@@ -61,6 +65,22 @@ def emotion_score(text: str) -> float:
 
 def _tokens(text: str) -> list[str]:
     return _TOKEN.findall((text or "").lower())
+
+
+def _fts_tokens(text: str) -> list[str]:
+    return _FTS_TOKEN.findall((text or "").lower())
+
+
+def _mentions_name(text: str, name: str) -> bool:
+    """Whole-name mention (casefolded inputs): 'Ann' does not match
+    'planning', 'New York' does not match 'new recipe'. CJK names have
+    no word boundaries, so they match as substrings."""
+    if not name:
+        return False
+    if _CJK.search(name):
+        return name in text
+    return re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)",
+                     text) is not None
 
 
 def hash_embedding(text: str, dim: int = _HASH_DIM) -> list[float]:
@@ -164,25 +184,38 @@ class MemoryStore:
         if "extracted" not in cols:  # migrate pre-extraction databases
             self.db.execute(
                 "ALTER TABLE episodic ADD COLUMN extracted INTEGER DEFAULT 0")
+        self.db.commit()  # index rollback must not undo the migration
         self._fts = self._init_fts()
         self.db.commit()
 
     # -- FTS5 keyword index -------------------------------------------
     def _init_fts(self) -> bool:
-        """Create the FTS5 index; backfill pre-FTS databases once."""
+        """Create the FTS5 index and reconcile it with the source rows.
+
+        A nonempty index is not proof of a complete one: an earlier
+        failed index write leaves gaps. Compare indexed text against
+        the source rows and rebuild on any mismatch. Any failure
+        (no FTS5, disk full during backfill) returns False so recall
+        uses the lexical fallback instead of losing memory entirely."""
         try:
             self.db.execute(
                 "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts"
                 " USING fts5(layer UNINDEXED, ref_id UNINDEXED, text)")
-        except sqlite3.Error:
-            return False  # SQLite built without FTS5: lexical fallback
-        indexed = self.db.execute(
-            "SELECT COUNT(*) FROM memories_fts").fetchone()[0]
-        if indexed == 0:
-            for layer, ref_id, text in self._all_texts():
-                self.db.execute(
+            indexed = {(layer, int(ref_id)): text
+                       for layer, ref_id, text in self.db.execute(
+                           "SELECT layer,ref_id,text FROM memories_fts")}
+            wanted = {(layer, int(ref_id)): text
+                      for layer, ref_id, text in self._all_texts()}
+            if indexed != wanted:
+                self.db.execute("DELETE FROM memories_fts")
+                self.db.executemany(
                     "INSERT INTO memories_fts (layer,ref_id,text)"
-                    " VALUES (?,?,?)", (layer, ref_id, text))
+                    " VALUES (?,?,?)",
+                    [(layer, ref_id, text)
+                     for (layer, ref_id), text in wanted.items()])
+        except sqlite3.Error:
+            self.db.rollback()
+            return False  # lexical fallback; source rows stay readable
         return True
 
     def _all_texts(self):
@@ -213,6 +246,19 @@ class MemoryStore:
             self.db.execute(
                 "INSERT INTO memories_fts (layer,ref_id,text)"
                 " VALUES (?,?,?)", (layer, ref_id, text))
+            self.db.commit()
+        except sqlite3.Error:
+            self.db.rollback()
+            self._fts = False  # never let the index break a write
+
+    def _fts_delete(self, layer: str, ref_id: int) -> None:
+        """Guarded index cleanup, same contract as _fts_upsert."""
+        if not getattr(self, "_fts", False):
+            return
+        try:
+            self.db.execute(
+                "DELETE FROM memories_fts WHERE layer=? AND ref_id=?",
+                (layer, ref_id))
             self.db.commit()
         except sqlite3.Error:
             self.db.rollback()
@@ -277,39 +323,69 @@ class MemoryStore:
                 "salience,embedding,embed_model,source_id)"
                 " VALUES (?,?,?,?,?,?,?,?)",
                 (time.time(), kind, text, emo, sal, vec, model, source_id))
-            if cur.lastrowid:
-                self._fts_upsert("semantic", int(cur.lastrowid), text)
+            if cur.rowcount <= 0:
+                # Another store inserted it after our duplicate check;
+                # lastrowid would point at an unrelated row. Do not
+                # index under it, and report not-new.
+                return False
+            self._fts_upsert("semantic", int(cur.lastrowid), text)
             return True
+
+    def _entity_write(self, sql: str, params: tuple, name: str) -> int:
+        """Entity write + FTS refresh in one database transaction.
+
+        BEGIN IMMEDIATE takes the write lock before reading the stored
+        notes back, so another store cannot commit newer notes between
+        our read and our index refresh and leave FTS describing stale
+        text. The index update runs under a savepoint: if it fails,
+        the entity write still commits and FTS disables itself."""
+        with self._lock:
+            self.db.commit()  # BEGIN IMMEDIATE needs no open transaction
+            try:
+                self.db.execute("BEGIN IMMEDIATE")
+                self.db.execute(sql, params)
+                row = self.db.execute(
+                    "SELECT id,notes FROM entity WHERE name=?",
+                    (name,)).fetchone()
+                if getattr(self, "_fts", False):
+                    try:
+                        self.db.execute("SAVEPOINT fts_entity")
+                        self.db.execute(
+                            "DELETE FROM memories_fts"
+                            " WHERE layer='entity' AND ref_id=?",
+                            (int(row[0]),))
+                        self.db.execute(
+                            "INSERT INTO memories_fts (layer,ref_id,text)"
+                            " VALUES ('entity',?,?)",
+                            (int(row[0]), f"{name} {row[1]}"))
+                        self.db.execute("RELEASE fts_entity")
+                    except sqlite3.Error:
+                        self.db.execute("ROLLBACK TO fts_entity")
+                        self.db.execute("RELEASE fts_entity")
+                        self._fts = False
+                self.db.commit()
+            except sqlite3.Error:
+                self.db.rollback()
+                raise
+            return int(row[0])
 
     def upsert_entity(self, name: str, kind: str = "thing",
                       notes: str = "") -> int:
-        with self._lock:
-            self._write(
-                "INSERT INTO entity (name,kind,notes,ts) VALUES (?,?,?,?)"
-                " ON CONFLICT(name) DO UPDATE SET"
-                " kind=CASE WHEN excluded.kind IN ('','thing')"
-                " THEN entity.kind ELSE excluded.kind END,"
-                " notes=CASE WHEN excluded.notes=''"
-                " THEN entity.notes ELSE excluded.notes END,"
-                " ts=excluded.ts",
-                (name, kind, notes, time.time()))
-            row = self.db.execute(
-                "SELECT id,notes FROM entity WHERE name=?",
-                (name,)).fetchone()
-            self._fts_upsert("entity", int(row[0]), f"{name} {row[1]}")
-            return int(row[0])
+        return self._entity_write(
+            "INSERT INTO entity (name,kind,notes,ts) VALUES (?,?,?,?)"
+            " ON CONFLICT(name) DO UPDATE SET"
+            " kind=CASE WHEN excluded.kind IN ('','thing')"
+            " THEN entity.kind ELSE excluded.kind END,"
+            " notes=CASE WHEN excluded.notes=''"
+            " THEN entity.notes ELSE excluded.notes END,"
+            " ts=excluded.ts",
+            (name, kind, notes, time.time()), name)
 
     def _ensure_entity(self, name: str) -> int:
         """Create endpoint only if missing; never erase stored details."""
-        with self._lock:
-            self._write(
-                "INSERT OR IGNORE INTO entity (name,kind,notes,ts)"
-                " VALUES (?,?,?,?)", (name, "thing", "", time.time()))
-            row = self.db.execute(
-                "SELECT id,notes FROM entity WHERE name=?",
-                (name,)).fetchone()
-            self._fts_upsert("entity", int(row[0]), f"{name} {row[1]}")
-            return int(row[0])
+        return self._entity_write(
+            "INSERT OR IGNORE INTO entity (name,kind,notes,ts)"
+            " VALUES (?,?,?,?)", (name, "thing", "", time.time()), name)
 
     def link_entities(self, src: str, dst: str, relation: str) -> bool:
         with self._lock:
@@ -331,13 +407,10 @@ class MemoryStore:
                 "INSERT OR REPLACE INTO procedural"
                 " (ts,name,steps,embedding,embed_model) VALUES (?,?,?,?,?)",
                 (time.time(), name, steps, vec, model))
-            if old and int(old[0]) != int(cur.lastrowid or 0) \
-                    and self._fts:
-                self.db.execute(
-                    "DELETE FROM memories_fts"
-                    " WHERE layer='procedural' AND ref_id=?",
-                    (int(old[0]),))
-                self.db.commit()
+            if old and int(old[0]) != int(cur.lastrowid or 0):
+                # Guarded: cleanup failure must not fail the committed
+                # replacement (extraction would skip remaining items).
+                self._fts_delete("procedural", int(old[0]))
             if cur.lastrowid:
                 self._fts_upsert("procedural", int(cur.lastrowid),
                                  f"{name} {steps}")
@@ -424,7 +497,11 @@ class MemoryStore:
             item["passes"]["vector"] = rank
 
     def _fts_pass(self, cand: dict, query: str) -> None:
-        toks = [t for t in dict.fromkeys(_tokens(query))
+        # Query terms cut like the index tokenizer (unicode61), so
+        # Japanese runs and accented words can match; the lexical
+        # fallback keeps the embedding tokenizer on both sides.
+        cut = _fts_tokens if self._fts else _tokens
+        toks = [t for t in dict.fromkeys(cut(query))
                 if t not in _STOPWORDS]
         if not toks:
             return
@@ -461,13 +538,11 @@ class MemoryStore:
             "SELECT id,name FROM entity")}
         if not entities:
             return
-        qlow = f" {(query or '').casefold()} "
-        qtoks = set(_tokens(query))
+        qlow = (query or "").casefold()
         activation: dict[int, float] = {}
         for row_id, name in entities.items():
             folded = (name or "").casefold()
-            if folded and (folded in qlow
-                           or set(_tokens(name)) & qtoks):
+            if folded and _mentions_name(qlow, folded):
                 activation[int(row_id)] = 1.0
         if not activation:
             return
@@ -500,7 +575,8 @@ class MemoryStore:
                 text = item["text"].casefold()
                 act = max((a for row_id, a in activation.items()
                            if names.get(row_id)
-                           and names[row_id] in text), default=0.0)
+                           and _mentions_name(text, names[row_id])),
+                          default=0.0)
             if act > 0:
                 scored.append((act, item))
         scored.sort(key=lambda p: p[0], reverse=True)
@@ -535,8 +611,10 @@ class MemoryStore:
                          "relevance": round(item.get("relevance", 0.0), 4),
                          "passes": sorted(item["passes"])})
         hits.sort(key=lambda h: h["score"], reverse=True)
-        hits = hits[:max(top * 3, top)]
         if hits:  # temporal rerank: strong hits newest-first
+            # No shortlist cut before this: a candidate past any fixed
+            # cut can still clear the 0.8x threshold and belong in the
+            # newest-first strong group.
             threshold = 0.8 * hits[0]["score"]
             strong = sorted((h for h in hits if h["score"] >= threshold),
                             key=lambda h: h["ts"], reverse=True)
@@ -545,7 +623,11 @@ class MemoryStore:
         hits = hits[:top]
         if self.reranker is not None:  # optional cross-encoder hook
             try:
-                reranked = self.reranker(query, list(hits))
+                # Copies, so a hook that mutates then raises cannot
+                # corrupt the hits recall falls back to.
+                reranked = self.reranker(
+                    query, [{**h, "passes": list(h["passes"])}
+                            for h in hits])
                 if isinstance(reranked, list) and reranked:
                     hits = reranked[:top]
             except Exception:  # noqa: BLE001 - rerank must not break recall

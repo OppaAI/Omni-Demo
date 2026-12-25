@@ -230,6 +230,8 @@ def test_temporal_rerank_newest_strong_hit_first(tmp_path):
 
 def test_fts_backfill_for_pre_fts_database(tmp_path):
     mem = store(tmp_path)
+    if not mem._fts:  # SQLite without FTS5: lexical fallback covers it
+        return
     mem.add_semantic("User keeps a xylophone in the spare room")
     mem.db.execute("DELETE FROM memories_fts")
     mem.db.commit()
@@ -248,3 +250,56 @@ def test_optional_reranker_hook(tmp_path):
     reranked = mem.recall("tea")
     assert [h["text"] for h in reranked] == \
         [h["text"] for h in reversed(plain)]
+
+
+def test_fts_reopen_repairs_incomplete_index(tmp_path):
+    mem = store(tmp_path)
+    if not mem._fts:
+        return
+    mem.add_semantic("User drinks tea")
+    mem.add_semantic("User keeps a xylophone")
+    # Simulate a failed index write: base row kept, index entry gone,
+    # index still nonempty so an empty-only backfill would skip repair.
+    mem.db.execute(
+        "DELETE FROM memories_fts WHERE text LIKE '%xylophone%'")
+    mem.db.commit()
+    mem.close()
+    reopened = MemoryStore(tmp_path / "memory.db")
+    hits = reopened.recall("xylophone")
+    assert hits and "fts" in hits[0]["passes"]
+
+
+def test_fts_query_tokens_match_index_tokenizer(tmp_path):
+    mem = store(tmp_path)
+    if not mem._fts:
+        return
+    mem.add_semantic("User studies 日本語 every morning")
+    mem.add_semantic("User drinks café au lait")
+    hits = mem.recall("日本語")
+    assert hits and "fts" in hits[0]["passes"]
+    hits = mem.recall("café")
+    assert hits and "fts" in hits[0]["passes"]
+
+
+def test_graph_needs_whole_entity_name(tmp_path):
+    mem = store(tmp_path)
+    mem.upsert_entity("Ann", kind="person", notes="gardener")
+    mem.upsert_entity("New York", kind="place", notes="big city")
+    mem.add_semantic("The annual budget planning is done")
+    mem.add_semantic("A new recipe for soup")
+    for query in ("planning", "new recipe"):
+        graph = [h for h in mem.recall(query) if "graph" in h["passes"]]
+        assert not graph, (query, graph)
+    hits = mem.recall("Ann")
+    assert any("graph" in h["passes"] and "Ann" in h["text"]
+               for h in hits)
+
+
+def test_reranker_mutation_then_raise_keeps_hits(tmp_path):
+    def bad_hook(_query, hits):
+        hits[0]["text"] = "corrupted"
+        raise RuntimeError("hook failed")
+    mem = MemoryStore(tmp_path / "memory.db", reranker=bad_hook)
+    mem.add_semantic("User likes jasmine tea", kind="preference")
+    hits = mem.recall("jasmine tea")
+    assert hits and "jasmine" in hits[0]["text"]
