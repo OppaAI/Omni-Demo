@@ -20,6 +20,7 @@ is required; an optional reranker callable can be injected.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -105,6 +106,47 @@ def _mentions_name(text: str, name: str) -> bool:
                      text) is not None
 
 
+def _load_sqlite_vec(db: sqlite3.Connection):
+    """Load sqlite-vec when installed; return module or None (Python
+    cosine fallback keeps memory working without the extension)."""
+    try:
+        import sqlite_vec
+    except Exception:  # noqa: BLE001 - optional extension
+        return None
+    try:
+        db.enable_load_extension(True)
+        sqlite_vec.load(db)
+        return sqlite_vec
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        try:
+            db.enable_load_extension(False)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+_VEC_LAYERS = ("episodic", "semantic", "entity", "procedural",
+               "prospective", "observation")
+_VEC_SELECT = {
+    "episodic":
+        "SELECT id,embedding,embed_model FROM episodic"
+        " WHERE status IS NULL OR status='active'",
+    "semantic":
+        "SELECT id,embedding,embed_model FROM semantic"
+        " WHERE status IS NULL OR status='active'",
+    "entity":
+        "SELECT id,embedding,embed_model FROM entity",
+    "procedural":
+        "SELECT id,embedding,embed_model FROM procedural",
+    "prospective":
+        "SELECT id,embedding,embed_model FROM prospective WHERE done=0",
+    "observation":
+        "SELECT id,embedding,embed_model FROM observation"
+        " WHERE status IS NULL OR status='active'",
+}
+
+
 def _alias_list(raw) -> list[str]:
     """Normalize stored JSON / model-provided aliases to a string list."""
     if isinstance(raw, str):
@@ -184,6 +226,12 @@ CREATE TABLE IF NOT EXISTS procedural (
 CREATE TABLE IF NOT EXISTS prospective (
     id INTEGER PRIMARY KEY, ts REAL, due REAL, text TEXT,
     done INTEGER DEFAULT 0, embedding TEXT, embed_model TEXT);
+CREATE TABLE IF NOT EXISTS observation (
+    id INTEGER PRIMARY KEY, ts REAL, text TEXT UNIQUE,
+    evidence INTEGER DEFAULT 1, embedding TEXT, embed_model TEXT,
+    status TEXT DEFAULT 'active');
+CREATE TABLE IF NOT EXISTS memory_meta (
+    key TEXT PRIMARY KEY, value TEXT);
 """
 
 _MIGRATIONS = {
@@ -248,6 +296,11 @@ class MemoryStore:
                 "ALTER TABLE episodic ADD COLUMN extracted INTEGER DEFAULT 0")
         self.db.commit()  # index rollback must not undo the migration
         self._fts = self._init_fts()
+        self._vec_mod = _load_sqlite_vec(self.db)
+        self._vec_ready = False
+        self._vec_dim = 0
+        self._vec_model = ""
+        self._init_vec()
         self.db.commit()
 
     # -- FTS5 keyword index -------------------------------------------
@@ -299,6 +352,10 @@ class MemoryStore:
         for row_id, text in self.db.execute(
                 "SELECT id,text FROM prospective WHERE done=0"):
             yield "prospective", row_id, text
+        for row_id, text in self.db.execute(
+                "SELECT id,text FROM observation"
+                " WHERE status IS NULL OR status='active'"):
+            yield "observation", row_id, text
 
     def _fts_upsert(self, layer: str, ref_id: int, text: str) -> None:
         """Keep the keyword index in step with a write (lock held)."""
@@ -328,6 +385,125 @@ class MemoryStore:
         except sqlite3.Error:
             self.db.rollback()
             self._fts = False  # never let the index break a write
+
+    # -- sqlite-vec cosine index (per layer, rowid = layer row id) ----
+    def _init_vec(self) -> None:
+        """Restore/rebuild the sqlite-vec tables from stored rows."""
+        self._vec_ready = False
+        self._vec_dim = 0
+        self._vec_model = ""
+        if self._vec_mod is None:
+            return
+        try:
+            counts: dict[tuple[str, int], int] = {}
+            for layer in _VEC_LAYERS:
+                for _rid, emb, model in self.db.execute(_VEC_SELECT[layer]):
+                    try:
+                        vec = json.loads(emb or "[]")
+                    except (TypeError, json.JSONDecodeError):
+                        continue
+                    if isinstance(vec, list) and vec:
+                        key = (model or "", len(vec))
+                        counts[key] = counts.get(key, 0) + 1
+            if not counts:
+                return
+            preferred = [k for k in counts if k[0] == self.embedder.model]
+            model, dim = max(preferred or list(counts),
+                             key=lambda k: counts[k])
+            self._rebuild_vec(model, dim)
+        except (sqlite3.Error, ValueError):
+            self._vec_ready = False
+
+    def _rebuild_vec(self, model: str, dim: int) -> int:
+        """Recreate vec0 tables for (model, dim) and index matching rows."""
+        if self._vec_mod is None or dim <= 0:
+            self._vec_ready = False
+            return 0
+        with self._lock:
+            try:
+                for layer in _VEC_LAYERS:
+                    self.db.execute(f"DROP TABLE IF EXISTS {layer}_vec")
+                    self.db.execute(
+                        f"CREATE VIRTUAL TABLE {layer}_vec USING vec0("
+                        f"embedding float[{int(dim)}] distance_metric=cosine)")
+                total = 0
+                for layer in _VEC_LAYERS:
+                    for rid, emb, emodel in self.db.execute(
+                            _VEC_SELECT[layer]):
+                        if (emodel or "") != (model or ""):
+                            continue
+                        try:
+                            vec = json.loads(emb or "[]")
+                        except (TypeError, json.JSONDecodeError):
+                            continue
+                        if not isinstance(vec, list) or len(vec) != dim:
+                            continue
+                        self.db.execute(
+                            f"INSERT INTO {layer}_vec(rowid,embedding)"
+                            " VALUES (?,?)",
+                            (int(rid),
+                             self._vec_mod.serialize_float32(vec)))
+                        total += 1
+                for key, value in (("vec_model", model or ""),
+                                   ("vec_dim", str(int(dim)))):
+                    self.db.execute(
+                        "INSERT INTO memory_meta(key,value) VALUES (?,?)"
+                        " ON CONFLICT(key) DO UPDATE SET"
+                        " value=excluded.value", (key, value))
+                self.db.commit()
+                self._vec_ready = True
+                self._vec_dim = int(dim)
+                self._vec_model = model or ""
+                return total
+            except (sqlite3.Error, AttributeError):
+                self.db.rollback()
+                self._vec_ready = False
+                self._vec_dim = 0
+                self._vec_model = ""
+                return 0
+
+    def _vec_index(self, layer: str, row_id: int, vec, model: str) -> None:
+        if isinstance(vec, str):
+            try:
+                vec = json.loads(vec)
+            except (TypeError, json.JSONDecodeError):
+                return
+        if self._vec_mod is None or not isinstance(vec, list) or not vec:
+            return
+        dim = len(vec)
+        model = model or ""
+        with self._lock:
+            try:
+                if (not self._vec_ready or dim != self._vec_dim
+                        or model != self._vec_model):
+                    # Model/dimension changed (or first write): rebuild
+                    # includes this already-committed row.
+                    self._rebuild_vec(model, dim)
+                    return
+                self.db.execute(
+                    f"DELETE FROM {layer}_vec WHERE rowid=?",
+                    (int(row_id),))
+                self.db.execute(
+                    f"INSERT INTO {layer}_vec(rowid,embedding) VALUES (?,?)",
+                    (int(row_id),
+                     self._vec_mod.serialize_float32(vec)))
+                self.db.commit()
+            except (sqlite3.Error, AttributeError):
+                self.db.rollback()
+                self._vec_ready = False
+
+    def _vec_delete(self, layer: str, row_id: int) -> None:
+        if self._vec_mod is None or not self._vec_ready:
+            return
+        with self._lock:
+            try:
+                self.db.execute(
+                    f"DELETE FROM {layer}_vec WHERE rowid=?",
+                    (int(row_id),))
+                self.db.commit()
+            except sqlite3.Error:
+                self.db.rollback()
+                self._vec_ready = False
 
     # -- writes ------------------------------------------------------
     def _vec(self, text: str) -> tuple[str, str]:
@@ -361,6 +537,7 @@ class MemoryStore:
             row_id = int(cur.lastrowid)
             self._fts_upsert("episodic", row_id,
                              f"{user_text} {reply_text}")
+            self._vec_index("episodic", row_id, vec, model)
             self.working.add(user_text, reply_text)
             return row_id
 
@@ -396,6 +573,7 @@ class MemoryStore:
                         " WHERE id=?",
                         (now, vec, model, now, int(row[0])))
                     self._fts_upsert("semantic", int(row[0]), row[1])
+                    self._vec_index("semantic", int(row[0]), vec, model)
                     return True
                 return False
             cur = self._write(
@@ -409,6 +587,7 @@ class MemoryStore:
                 # index under it, and report not-new.
                 return False
             self._fts_upsert("semantic", int(cur.lastrowid), text)
+            self._vec_index("semantic", int(cur.lastrowid), vec, model)
             return True
 
     def supersede_fact(self, old, new=None) -> bool:
@@ -449,7 +628,131 @@ class MemoryStore:
             if cur.rowcount <= 0:
                 return False
             self._fts_delete("semantic", old_id)
+            self._vec_delete("semantic", old_id)
             return True
+
+    # -- observations (synthesized user profile) ---------------------
+    def add_observation(self, text: str, evidence: int = 1) -> bool:
+        text = " ".join((text or "").split())[:400]
+        if not text:
+            return False
+        ev = max(1, min(99, int(evidence or 1)))
+        vec, model = self._vec(text)
+        with self._lock:
+            folded = text.casefold()
+            row = None
+            for cand in self.db.execute(
+                    "SELECT id,text,status FROM observation"):
+                if cand[1].casefold() == folded:
+                    row = cand
+                    break
+            if row is not None:
+                if (row[2] or "active") != "archived":
+                    return False
+                self._write(
+                    "UPDATE observation SET status='active', ts=?,"
+                    " evidence=?, embedding=?, embed_model=? WHERE id=?",
+                    (time.time(), ev, vec, model, int(row[0])))
+                self._fts_upsert("observation", int(row[0]), row[1])
+                self._vec_index("observation", int(row[0]), vec, model)
+                return True
+            cur = self._write(
+                "INSERT INTO observation (ts,text,evidence,embedding,"
+                "embed_model,status) VALUES (?,?,?,?,?,'active')",
+                (time.time(), text, ev, vec, model))
+            rid = int(cur.lastrowid)
+            self._fts_upsert("observation", rid, text)
+            self._vec_index("observation", rid, vec, model)
+            return True
+
+    def replace_observations(self, items) -> int:
+        """Replace the active observation set with a synthesized list."""
+        cleaned = []
+        seen = set()
+        for item in (items or []):
+            if isinstance(item, dict):
+                text = _str(item.get("text"), 400)
+                raw_ev = item.get("evidence", 1)
+            else:
+                text = _str(item, 400)
+                raw_ev = 1
+            if not text:
+                continue
+            folded = text.casefold()
+            if folded in seen:
+                continue
+            seen.add(folded)
+            try:
+                ev = max(1, min(99, int(raw_ev or 1)))
+            except (TypeError, ValueError):
+                ev = 1
+            cleaned.append((text, ev))
+        if not cleaned:
+            return 0
+        embedded = self.embedder.embed_many_with_model(
+            [text for text, _ in cleaned])
+        with self._lock:
+            by_fold = {}
+            active_ids = set()
+            for rid, text, status in self.db.execute(
+                    "SELECT id,text,status FROM observation"):
+                by_fold[text.casefold()] = (int(rid), text)
+                if (status or "active") == "active":
+                    active_ids.add(int(rid))
+            keep_ids = set()
+            for (text, ev), (vec, model) in zip(cleaned, embedded):
+                existing = by_fold.get(text.casefold())
+                if existing:
+                    rid = existing[0]
+                    self._write(
+                        "UPDATE observation SET ts=?, evidence=?,"
+                        " embedding=?, embed_model=?, status='active'"
+                        " WHERE id=?",
+                        (time.time(), ev, json.dumps(vec), model, rid))
+                else:
+                    cur = self._write(
+                        "INSERT INTO observation (ts,text,evidence,"
+                        " embedding,embed_model,status)"
+                        " VALUES (?,?,?,?,?,'active')",
+                        (time.time(), text, ev, json.dumps(vec), model))
+                    rid = int(cur.lastrowid)
+                keep_ids.add(rid)
+                self._fts_upsert("observation", rid, text)
+                self._vec_index("observation", rid, vec, model)
+            for rid in active_ids - keep_ids:
+                self._write(
+                    "UPDATE observation SET status='superseded'"
+                    " WHERE id=?", (rid,))
+                self._fts_delete("observation", rid)
+                self._vec_delete("observation", rid)
+        return len(cleaned)
+
+    def active_observations(self, limit: int = 20) -> list[dict]:
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT text,evidence FROM observation"
+                " WHERE status IS NULL OR status='active'"
+                " ORDER BY ts DESC LIMIT ?", (int(limit),)).fetchall()
+        return [{"text": text, "evidence": ev}
+                for text, ev in rows]
+
+    def get_meta(self, key: str) -> str | None:
+        with self._lock:
+            row = self.db.execute(
+                "SELECT value FROM memory_meta WHERE key=?",
+                (key,)).fetchone()
+        return row[0] if row else None
+
+    def set_meta(self, key: str, value: str) -> None:
+        self._write(
+            "INSERT INTO memory_meta(key,value) VALUES (?,?)"
+            " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, value))
+
+    def facts_fingerprint(self) -> str:
+        facts = sorted(self.active_facts(500))
+        return hashlib.sha256(
+            "\n".join(facts).encode("utf-8")).hexdigest()
 
     def _entity_row_locked(self, name: str) -> dict | None:
         """Find an entity by canonical name or any alias (casefolded)."""
@@ -477,6 +780,8 @@ class MemoryStore:
         """Write entity + embedding + FTS in one transaction."""
         alias_json = json.dumps(aliases, ensure_ascii=False)
         alias_text = " ".join(aliases)
+        embedding_json = (vec if isinstance(vec, str)
+                          else json.dumps(vec))
         with self._lock:
             self.db.commit()  # BEGIN IMMEDIATE needs no open transaction
             try:
@@ -486,13 +791,13 @@ class MemoryStore:
                         "INSERT INTO entity (name,kind,notes,ts,aliases,"
                         "embedding,embed_model) VALUES (?,?,?,?,?,?,?)",
                         (name, kind, notes, time.time(), alias_json,
-                         json.dumps(vec), model))
+                         embedding_json, model))
                     row_id = int(cur.lastrowid)
                 else:
                     self.db.execute(
                         "UPDATE entity SET name=?,kind=?,notes=?,aliases=?,"
                         "embedding=?,embed_model=? WHERE id=?",
-                        (name, kind, notes, alias_json, json.dumps(vec),
+                        (name, kind, notes, alias_json, embedding_json,
                          model, row_id))
                 if getattr(self, "_fts", False):
                     try:
@@ -549,8 +854,10 @@ class MemoryStore:
         embed_text = " ".join(
             [canonical] + merged + ([final_notes] if final_notes else []))
         vec, model = self._vec(embed_text)
-        return self._save_entity(row_id, canonical, final_kind, final_notes,
-                                 merged, vec, model)
+        saved_id = self._save_entity(row_id, canonical, final_kind,
+                                     final_notes, merged, vec, model)
+        self._vec_index("entity", saved_id, vec, model)
+        return saved_id
 
     def _ensure_entity(self, name: str) -> int:
         """Create endpoint only if missing; never erase stored details."""
@@ -583,9 +890,12 @@ class MemoryStore:
                 # Guarded: cleanup failure must not fail the committed
                 # replacement (extraction would skip remaining items).
                 self._fts_delete("procedural", int(old[0]))
+                self._vec_delete("procedural", int(old[0]))
             if cur.lastrowid:
                 self._fts_upsert("procedural", int(cur.lastrowid),
                                  f"{name} {steps}")
+                self._vec_index("procedural", int(cur.lastrowid),
+                                vec, model)
             return old is None
 
     def add_prospective(self, text: str,
@@ -605,6 +915,8 @@ class MemoryStore:
                 (time.time(), due, text, vec, model))
             if cur.lastrowid:
                 self._fts_upsert("prospective", int(cur.lastrowid), text)
+                self._vec_index("prospective", int(cur.lastrowid),
+                                vec, model)
             return True
 
     # -- recall ------------------------------------------------------
@@ -617,30 +929,41 @@ class MemoryStore:
         """Every recallable row keyed by (layer, id)."""
         cand: dict = {}
 
-        def add(layer, row_id, text, ts, salience, embedding):
+        def add(layer, row_id, text, ts, salience, embedding,
+                embed_model=None):
             cand[(layer, int(row_id))] = {
                 "layer": layer, "id": int(row_id), "text": text,
                 "ts": ts or 0.0, "salience": salience,
-                "embedding": embedding, "passes": {}}
+                "embedding": embedding, "embed_model": embed_model or "",
+                "passes": {}}
 
-        for row_id, ts, user, reply, sal, emb in self.db.execute(
-                "SELECT id,ts,user_text,reply_text,salience,embedding"
-                " FROM episodic WHERE status IS NULL OR status='active'"):
+        for row_id, ts, user, reply, sal, emb, emodel in self.db.execute(
+                "SELECT id,ts,user_text,reply_text,salience,embedding,"
+                " embed_model FROM episodic"
+                " WHERE status IS NULL OR status='active'"):
             add("episodic", row_id,
                 f"User said: {user} Aiko replied: {reply}",
-                ts, sal or 0.3, emb)
-        for row_id, ts, kind, text, sal, emb in self.db.execute(
-                "SELECT id,ts,kind,text,salience,embedding FROM semantic"
-                " WHERE status IS NULL OR status='active'"):
-            add("semantic", row_id, f"{kind}: {text}", ts, sal or 0.4, emb)
-        for row_id, ts, name, steps, emb in self.db.execute(
-                "SELECT id,ts,name,steps,embedding FROM procedural"):
+                ts, sal or 0.3, emb, emodel)
+        for row_id, ts, kind, text, sal, emb, emodel in self.db.execute(
+                "SELECT id,ts,kind,text,salience,embedding,embed_model"
+                " FROM semantic WHERE status IS NULL OR status='active'"):
+            add("semantic", row_id, f"{kind}: {text}", ts, sal or 0.4,
+                emb, emodel)
+        for row_id, ts, name, steps, emb, emodel in self.db.execute(
+                "SELECT id,ts,name,steps,embedding,embed_model"
+                " FROM procedural"):
             add("procedural", row_id, f"skill {name}: {steps}",
-                ts, 0.5, emb)
-        for row_id, ts, text, emb in self.db.execute(
-                "SELECT id,ts,text,embedding FROM prospective"
+                ts, 0.5, emb, emodel)
+        for row_id, ts, text, emb, emodel in self.db.execute(
+                "SELECT id,ts,text,embedding,embed_model FROM prospective"
                 " WHERE done=0"):
-            add("prospective", row_id, f"reminder: {text}", ts, 0.6, emb)
+            add("prospective", row_id, f"reminder: {text}", ts, 0.6,
+                emb, emodel)
+        for row_id, ts, text, ev, emb, emodel in self.db.execute(
+                "SELECT id,ts,text,evidence,embedding,embed_model"
+                " FROM observation WHERE status IS NULL OR status='active'"):
+            add("observation", row_id, f"observation: {text}", ts,
+                0.7, emb, emodel)
         for row_id, name, kind, notes, ts, aliases, emb, model in \
                 self.db.execute(
                     "SELECT id,name,kind,notes,ts,aliases,embedding,"
@@ -655,23 +978,55 @@ class MemoryStore:
                         f"{name} {alias_text} {notes}"))
                 else:
                     emb = "[]"
-            add("entity", row_id, text, ts, 0.4, emb)
+            add("entity", row_id, text, ts, 0.4, emb, model)
         return cand
 
     def _vector_pass(self, cand: dict, query: str) -> None:
         qvec, qmodel = self.embedder.embed_with_model(query)
         qtoks = set(_tokens(query))
         min_rel = 0.05 if qmodel == _HASH_MODEL else REMOTE_MIN_COSINE
+        use_vec = (self._vec_mod is not None and self._vec_ready
+                   and self._vec_dim == len(qvec)
+                   and self._vec_model == qmodel)
+        vec_sims: dict[tuple[str, int], float] = {}
+        if use_vec:
+            k = max(1, len(cand))
+            try:
+                for layer in _VEC_LAYERS:
+                    rows = self.db.execute(
+                        f"SELECT rowid,distance FROM {layer}_vec"
+                        " WHERE embedding MATCH ? AND k=?"
+                        " ORDER BY distance",
+                        (self._vec_mod.serialize_float32(qvec),
+                         k)).fetchall()
+                    for rid, dist in rows:
+                        vec_sims[(layer, int(rid))] = 1.0 - float(dist)
+            except sqlite3.Error:
+                use_vec = False
+                vec_sims.clear()
         ranked = []
         for item in cand.values():
-            try:
-                vec = json.loads(item["embedding"] or "[]")
-            except json.JSONDecodeError:
-                vec = []
-            rel = _cosine(qvec, vec)
-            if rel == 0.0 and qtoks:  # embedder changed: lexical fallback
-                toks = set(_tokens(item["text"]))
-                rel = len(qtoks & toks) / max(len(qtoks | toks), 1)
+            if use_vec and (item["layer"], item["id"]) in vec_sims:
+                rel = vec_sims[(item["layer"], item["id"])]
+                if rel == 0.0 and qtoks:
+                    toks = set(_tokens(item["text"]))
+                    rel = len(qtoks & toks) / max(len(qtoks | toks), 1)
+            elif use_vec:
+                # Row not in the current vec space (old embedder or just
+                # written by another model): lexical fallback.
+                rel = 0.0
+                if qtoks:
+                    toks = set(_tokens(item["text"]))
+                    rel = len(qtoks & toks) / max(len(qtoks | toks), 1)
+            else:
+                try:
+                    vec = json.loads(item["embedding"] or "[]")
+                except json.JSONDecodeError:
+                    vec = []
+                rel = _cosine(qvec, vec)
+                if rel == 0.0 and qtoks:  # changed: lexical fallback
+                    toks = set(_tokens(item["text"]))
+                    rel = len(qtoks & toks) / max(len(qtoks | toks), 1)
             item["relevance"] = rel
             if rel > min_rel:
                 ranked.append(item)
@@ -1055,6 +1410,7 @@ class MemoryStore:
                     raise
                 for cand in candidates:
                     self._fts_delete(cand["layer"], cand["id"])
+                    self._vec_delete(cand["layer"], cand["id"])
         return {"archived": 0 if dry_run else len(candidates),
                 "kept": scanned - len(candidates),
                 "candidates": candidates[:50]}
@@ -1078,6 +1434,9 @@ class MemoryStore:
                 ("prospective",
                  "SELECT id,text,NULL,embed_model FROM prospective"
                  " WHERE done=0"),
+                ("observation",
+                 "SELECT id,text,NULL,embed_model FROM observation"
+                 " WHERE status IS NULL OR status='active'"),
             ):
                 for row_id, a, b, model in self.db.execute(sql):
                     if model != target or not a:
@@ -1094,6 +1453,8 @@ class MemoryStore:
         embedded = self.embedder.embed_many_with_model(
             [text for _, _, text, _ in rows])
         updated = 0
+        new_model = None
+        new_dim = 0
         with self._lock:
             try:
                 for (table, row_id, _text, _old), (vec, model) in zip(
@@ -1104,11 +1465,15 @@ class MemoryStore:
                         f"UPDATE {table} SET embedding=?, embed_model=?"
                         " WHERE id=?", (json.dumps(vec), model, row_id))
                     updated += 1
+                    new_model = new_model or model
+                    new_dim = new_dim or len(vec)
                 if updated:
                     self.db.commit()
             except sqlite3.Error:
                 self.db.rollback()
                 raise
+        if updated and new_model:
+            self._rebuild_vec(new_model, new_dim)
         return updated
 
     def maintenance(self, now: float | None = None) -> dict:
@@ -1119,7 +1484,7 @@ class MemoryStore:
         return {"consolidated": consolidated, "reembedded": reembedded,
                 "archived": forgot.get("archived", 0)}
 
-    def active_facts(self, limit: int = 40) -> list[str]:
+    def active_facts(self, limit: int = 40) -> list[str]:  # noqa: D401
         with self._lock:
             return [r[0] for r in self.db.execute(
                 "SELECT text FROM semantic"
@@ -1199,6 +1564,19 @@ Today's date is given in the user message: convert relative dates
 assistant's claims, small talk, questions, or anything uncertain.
 Empty lists when nothing qualifies. emotion/salience are 0..1 for the
 turn (0 is fine)."""
+
+
+_OBSERVE_PROMPT = """You maintain a concise long-term profile of ONE user for a local voice companion.
+You receive that user's current facts and existing observations.
+Return ONLY a JSON object, no prose:
+{"observations":[{"text":"short standalone observation","evidence":2}]}
+Rules: synthesize only from the facts given; never invent. Merge related
+facts into a few stable observations (preferences, people/pets, routines,
+ongoing plans, important context) - at most 8 total. Each observation is
+one short sentence about the user, e.g. "User likes jasmine tea and owns
+a black cat named Louis." evidence is the number of facts supporting it
+(integer >= 1). Keep existing observations that remain supported; omit
+contradicted or obsolete ones. If no facts exist, return empty list."""
 
 
 def extract_endpoint(url: str) -> str:
@@ -1342,6 +1720,57 @@ class MemoryExtractor:
         counts = self.store.apply_extraction(data, source_id=episodic_id)
         self.log(f"memory extract: {counts}")
         return counts
+
+    def synthesize_observations(self, max_observations: int = 8) -> int:
+        """Background profile synthesis (Hindsight-style observations)
+        from active semantic facts using the same local model."""
+        try:
+            facts = self.store.active_facts(200)
+        except Exception:  # noqa: BLE001 - best effort
+            return 0
+        if not facts:
+            return 0
+        fingerprint = self.store.facts_fingerprint()
+        if self.store.get_meta("obs_facts_hash") == fingerprint:
+            return 0
+        existing = self.store.active_observations(20)
+        lines = ["Known facts (newest first):"]
+        lines.extend(f"- {fact[:240]}" for fact in facts)
+        if existing:
+            lines.append("Existing observations:")
+            lines.extend(f"- {item['text']}" for item in existing)
+        lines.append(f"Return at most {int(max_observations)} observations.")
+        payload = {
+            "model": self.model,
+            "temperature": 0,
+            "max_tokens": self.max_tokens,
+            "messages": [
+                {"role": "system", "content": _OBSERVE_PROMPT},
+                {"role": "user", "content": "\n".join(lines)},
+            ],
+        }
+        if self.disable_thinking:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        resp = self.transport(self.endpoint, payload, headers, self.timeout)
+        content = resp["choices"][0]["message"]["content"]
+        data = parse_extraction(content)
+        raw = data.get("observations")
+        if not isinstance(raw, list):
+            raise ValueError("observer returned no observations list")
+        items = []
+        for item in raw[:int(max_observations)]:
+            if isinstance(item, dict) and _str(item.get("text"), 400):
+                items.append(item)
+            elif isinstance(item, str) and item.strip():
+                items.append({"text": item.strip(), "evidence": 1})
+        count = self.store.replace_observations(items)
+        if count:
+            self.store.set_meta("obs_facts_hash", fingerprint)
+        self.log(f"memory observe: {count} observations")
+        return count
 
     @staticmethod
     def _http_transport(url, payload, headers, timeout):

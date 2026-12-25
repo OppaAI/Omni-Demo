@@ -455,3 +455,78 @@ def test_reembed_stale_and_maintenance(tmp_path):
     assert row[0] == "new-model" and row[1] == "[1.0, 0.0]"
     stats = mem.maintenance()
     assert set(stats) == {"consolidated", "reembedded", "archived"}
+
+
+def test_sqlite_vec_index_syncs_with_recall_and_forget(tmp_path):
+    mem = store(tmp_path)
+    mem.add_semantic("User likes jasmine tea", kind="preference")
+    if mem._vec_mod is None:
+        return  # Python cosine fallback still covered by other tests
+    assert mem._vec_ready
+    count = mem.db.execute(
+        "SELECT count(*) FROM semantic_vec").fetchone()[0]
+    assert count == 1
+    hits = mem.recall("jasmine tea")
+    assert any(h["layer"] == "semantic" and "jasmine" in h["text"]
+               and "vector" in h["passes"] for h in hits)
+    now = time.time()
+    mem.db.execute(
+        "UPDATE semantic SET ts=?, last_access=NULL, access_count=0,"
+        " access_days=0, last_access_day=0 WHERE text=?",
+        (now - 200 * 86400, "User likes jasmine tea"))
+    mem.db.commit()
+    assert mem.forget(now=now)["archived"] == 1
+    assert mem.db.execute(
+        "SELECT count(*) FROM semantic_vec").fetchone()[0] == 0
+    assert not any("jasmine" in h["text"] for h in mem.recall("jasmine"))
+
+
+def test_observations_profile_and_synthesis(tmp_path):
+    mem = store(tmp_path)
+    mem.add_semantic("User likes jasmine tea", kind="preference")
+    mem.add_semantic("User has a cat named Louis", kind="fact")
+    calls = []
+
+    def transport(url, payload, headers, timeout):
+        calls.append(payload)
+        content = _json.dumps({"observations": [
+            {"text": "User likes jasmine tea and has a black cat Louis.",
+             "evidence": 2},
+        ]})
+        return {"choices": [{"message": {"content": content}}]}
+
+    ext = MemoryExtractor(mem, "http://127.0.0.1:18061", "fake-model",
+                          transport=transport, log=lambda *_: None)
+    assert ext.synthesize_observations() == 1
+    assert len(calls) == 1
+    assert "Known facts" in calls[0]["messages"][1]["content"]
+    assert "jasmine tea" in calls[0]["messages"][1]["content"]
+    assert mem.active_observations()[0]["evidence"] == 2
+    hits = mem.recall("jasmine tea cat profile")
+    assert any(h["layer"] == "observation" and "Louis" in h["text"]
+               for h in hits)
+    if mem._vec_mod is not None:
+        assert mem.db.execute(
+            "SELECT count(*) FROM observation_vec").fetchone()[0] == 1
+    # unchanged facts: no second LLM call
+    assert ext.synthesize_observations() == 0
+    assert len(calls) == 1
+    # new fact -> synthesized list replaces stale observation
+    mem.add_semantic("User moved to Tokyo", kind="fact")
+
+    def transport2(url, payload, headers, timeout):
+        calls.append(payload)
+        content = _json.dumps({"observations": [
+            {"text": "User lives in Tokyo.", "evidence": 1},
+        ]})
+        return {"choices": [{"message": {"content": content}}]}
+
+    ext2 = MemoryExtractor(mem, "http://127.0.0.1:18061", "fake-model",
+                           transport=transport2, log=lambda *_: None)
+    assert ext2.synthesize_observations() == 1
+    assert [o["text"] for o in mem.active_observations()] == \
+        ["User lives in Tokyo."]
+    old = mem.db.execute(
+        "SELECT status FROM observation WHERE text LIKE '%jasmine%'"
+    ).fetchone()
+    assert old is not None and old[0] == "superseded"

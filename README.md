@@ -113,13 +113,15 @@ appear via SenseVoice in the right-hand bubble; Aiko answers in the left one.
 ## Memory
 
 `memory.py` adds local layered memory (SQLite `memory.db`, gitignored):
-working (last 7 chunks), episodic, semantic (facts/preferences), entity
-graph (with aliases and Voyage embeddings), procedural (skills),
-prospective (reminders). Recall follows the Aiko-chan shape, kept light:
-vector + FTS5/BM25 keyword + entity-graph spreading passes fused with
-reciprocal-rank fusion (plus emotion/salience and recency), then a
-temporal rerank that pulls strong hits newest-first; top 5 injected before
-the brain replies, each turn saved after the reply.
+working (last 7 chunks), episodic, semantic (facts/preferences),
+observation (synthesized user profile), entity graph (with aliases and
+Voyage embeddings), procedural (skills), prospective (reminders).
+Recall follows the Aiko-chan shape, kept light: sqlite-vec cosine KNN
+(per-layer `vec0` tables, Python cosine fallback) + FTS5/BM25 keyword +
+entity-graph spreading passes fused with reciprocal-rank fusion (plus
+emotion/salience and recency), then a temporal rerank that pulls strong
+hits newest-first; top 5 injected before the brain replies, each turn
+saved after the reply.
 
 Memory lifecycle (single-user, local):
 
@@ -139,17 +141,24 @@ Memory lifecycle (single-user, local):
   keeping one canonical row, link graph and embedding.
 - **Reminders** — open prospective items due within 24h (or overdue) are
   surfaced in the prompt context even when no memory matches the query.
+- **Observations (profile synthesis)** — Hindsight-style background
+  profile: when semantic facts change, maintenance asks the same local
+  Gemma for a short observation list grounded only in those facts and
+  replaces stale observations. Disable with `MEMORY_OBSERVATIONS=0`.
 - **Maintenance** — the relay runs `consolidate` + stale-embedding repair
-  + `forget()` at startup and every `MEMORY_MAINTENANCE_INTERVAL_H`
-  (default 12h); manual CLI: `python3 memory.py --maintenance`, or
-  `--forget --dry-run`, `--reembed`, `--consolidate`.
+  + `forget()` + observation synthesis at startup and every
+  `MEMORY_MAINTENANCE_INTERVAL_H` (default 12h); manual CLI:
+  `python3 memory.py --maintenance`, or `--forget --dry-run`,
+  `--reembed`, `--consolidate`.
 
 **Dependencies:** Python's stdlib SQLite with FTS5, plus the local
 Voyage 4 Nano embedding server (`EMBED_URL=http://127.0.0.1:18062`,
 started by `launch.sh`). If the embedding server is unavailable the shared
 embedder falls back to a local hashing embedding, so memory and the
 knowledge base keep working. `sqlite-vec` (in `requirements.txt`) is
-installed by `setup.sh`, which also checks FTS5 and `vec0` loading.
+installed by `setup.sh`, which also checks FTS5 and `vec0` loading; both
+memory (`<layer>_vec` tables) and the knowledge base use it for cosine
+KNN when available, with an automatic in-memory fallback.
 Disable with `MEMORY_ENABLED=0`, move with `MEMORY_DB=path` in `.env`.
 Tests: `python3 -m pytest tests/`.
 

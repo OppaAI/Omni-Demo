@@ -686,14 +686,19 @@ def serve_static(connection: ServerConnection, request, config: dict):
     return Response(http.HTTPStatus.OK, "OK", headers, body)
 
 
-def start_memory_maintenance(memory, config: dict, log=print) -> None:
-    """Run consolidate/reembed/forget at startup and periodically."""
+def start_memory_maintenance(memory, config: dict, extractor=None,
+                             log=print) -> None:
+    """Run consolidate/reembed/forget and profile synthesis at startup
+    and periodically."""
     try:
         interval_h = float(
             config.get("MEMORY_MAINTENANCE_INTERVAL_H", "12") or 12)
     except (TypeError, ValueError):
         interval_h = 12.0
     interval = max(0.05, interval_h) * 3600.0
+    observe = (extractor is not None and
+               (config.get("MEMORY_OBSERVATIONS", "1") or "1").lower()
+               not in ("0", "false", "no", "off"))
 
     def loop() -> None:
         while True:
@@ -703,6 +708,13 @@ def start_memory_maintenance(memory, config: dict, log=print) -> None:
                     log(f"memory maintenance: {stats}", flush=True)
             except Exception as exc:  # noqa: BLE001 - never stop the loop
                 log(f"memory maintenance failed: {exc}", flush=True)
+            if observe:
+                try:
+                    count = extractor.synthesize_observations()
+                    if count:
+                        log(f"memory observations: {count}", flush=True)
+                except Exception as exc:  # noqa: BLE001
+                    log(f"memory observations failed: {exc}", flush=True)
             time.sleep(interval)
 
     threading.Thread(target=loop, name="memory-maintenance",
@@ -718,11 +730,11 @@ async def main(host: str, port: int, config: dict) -> None:
         try:
             memory = MemoryStore(config.get("MEMORY_DB", str(ROOT / "memory.db")))
             print(f"memory ready ({memory.embedder.model})", flush=True)
-            start_memory_maintenance(memory, config)
             extractor = MemoryExtractor.from_config(memory, config)
             if extractor is not None:
                 print(f"memory extraction on ({extractor.model} @ "
                       f"{extractor.endpoint})", flush=True)
+            start_memory_maintenance(memory, config, extractor=extractor)
         except Exception as exc:  # noqa: BLE001
             print(f"memory disabled: {exc}", flush=True)
     knowledge = None
