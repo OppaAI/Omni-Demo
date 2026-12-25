@@ -270,7 +270,6 @@ class GemmaBrain:
         self.memory = memory
         self.extractor = extractor
         self.knowledge = knowledge
-        self.history: list = []
         # Memory saves run on one background worker so embedding/SQLite
         # latency never delays the spoken reply.
         self._save_q: "queue.Queue" = queue.Queue()
@@ -296,8 +295,11 @@ class GemmaBrain:
             if resp.status != 200:
                 raise RuntimeError(f"gemma server not healthy: {resp.status}")
 
-    def iter_pieces(self, pcm24: bytes, said: str | None = None):
+    def iter_pieces(self, pcm24: bytes, said: str | None = None,
+                    history: list | None = None):
         """Yield incremental reply text pieces (SSE from llama-server)."""
+        if history is None:
+            history = []
         wav16 = pcm24_to_wav16(pcm24)
         audio_b64 = base64.b64encode(wav16).decode()
         # ASR transcript anchors tool-routing on the text path (audio-only
@@ -351,7 +353,8 @@ class GemmaBrain:
             {"type": "text", "text": prompt},
         ]
         messages = ([{"role": "system", "content": self.system}]
-                    if self.system else []) + self.history +                    [{"role": "user", "content": content}]
+                    if self.system else []) + history + [
+                        {"role": "user", "content": content}]
         final_text = ""
         for _round in range(4):  # 3 tool rounds + final reply round
             body = json.dumps({
@@ -470,9 +473,9 @@ class GemmaBrain:
                 messages.append({"role": "tool", "tool_call_id": c["id"],
                                  "content": json.dumps(result)})
         # Working memory: last 7 chunks (Miller 7 +/- 2).
-        self.history.append({"role": "user", "content": content})
-        self.history.append({"role": "assistant", "content": final_text})
-        self.history = self.history[-14:]
+        history.append({"role": "user", "content": content})
+        history.append({"role": "assistant", "content": final_text})
+        del history[:-14]
         if self.memory is not None and final_text:
             self._save_q.put((said, final_text))
         yield final_text
@@ -565,7 +568,7 @@ def transcribe(pcm24: bytes) -> str:
 # websocket session
 
 
-async def page_turn(conn, config, tts, brain) -> None:
+async def page_turn(conn, config, tts, brain, history) -> None:
     """One hold-to-talk turn: mic PCM -> brain text, her-voice out."""
     buf = bytearray()
     MAX_TURN_BYTES = int(20 * MIC_RATE * 2)  # cap turns at 20 s of audio
@@ -602,7 +605,7 @@ async def page_turn(conn, config, tts, brain) -> None:
 
     def producer() -> None:
         try:
-            for piece in brain.iter_pieces(bytes(buf), said=said):
+            for piece in brain.iter_pieces(bytes(buf), said=said, history=history):
                 loop.call_soon_threadsafe(piece_q.put_nowait, ("piece", piece))
         except Exception as exc:  # noqa: BLE001
             import traceback; traceback.print_exc()
@@ -652,9 +655,10 @@ async def page_turn(conn, config, tts, brain) -> None:
 
 
 async def handler(conn, config, tts, brain) -> None:
+    history = []
     try:
         while True:
-            await page_turn(conn, config, tts, brain)
+            await page_turn(conn, config, tts, brain, history)
     except Exception as exc:  # noqa: BLE001 - keep the server alive per client
         import traceback; traceback.print_exc()
         print(f"session ended: {type(exc).__name__}: {exc}", flush=True)
@@ -752,10 +756,12 @@ async def main(host: str, port: int, config: dict) -> None:
                   f"{config.get('RERANK_URL')})", flush=True)
         except Exception as exc:  # noqa: BLE001
             print(f"reranker disabled: {exc}", flush=True)
-    if MemoryStore is not None and config.get("MEMORY_ENABLED", "1") != "0":
+    if MemoryStore is not None and config.get("MEMORY_ENABLED", "0") == "1":
         try:
             memory = MemoryStore(config.get("MEMORY_DB", str(ROOT / "memory.db")),
                                 reranker=rerank_hook)
+            print("WARNING: personal memory is shared by all connections; "
+                  "enable only for a trusted single-user deployment", flush=True)
             print(f"memory ready ({memory.embedder.model})", flush=True)
             extractor = MemoryExtractor.from_config(memory, config)
             if extractor is not None:

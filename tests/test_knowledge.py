@@ -78,6 +78,26 @@ def test_refresh_picks_up_new_files(tmp_path):
     assert hits and hits[0]["source"] == "gifts.md"
 
 
+def test_unreadable_changed_note_keeps_old_index_and_is_retried(tmp_path, monkeypatch):
+    vault = make_vault(tmp_path)
+    kb = KnowledgeBase(vault)
+    note = vault / "visiting.md"
+    note.write_text("# Parking\nParking is now on the roof.", encoding="utf-8")
+    original = Path.read_text
+
+    def read_text(path, *args, **kwargs):
+        if path == note:
+            raise OSError("temporarily unavailable")
+        return original(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", read_text)
+        kb.refresh(force=True)
+        assert "Free parking" in kb.results_text("visitor parking")
+    kb.refresh(force=True)
+    assert "on the roof" in kb.results_text("parking")
+
+
 def test_missing_directory_is_empty(tmp_path):
     kb = KnowledgeBase(tmp_path / "does-not-exist")
     assert kb.chunk_count == 0

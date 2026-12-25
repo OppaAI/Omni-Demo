@@ -132,6 +132,13 @@ appear via SenseVoice in the right-hand bubble; Aiko answers in the left one.
 
 ## Memory
 
+Persistent memory is disabled by default. Set `MEMORY_ENABLED=1` in `.env`
+only for a trusted single-user deployment: the memory database is shared by
+all connections and has no user or tenant isolation. Conversation history is
+separate for each WebSocket connection and is lost when it disconnects. This
+app has no authentication or document-level access control; do not expose it
+to untrusted users or use it for confidential multi-user workloads.
+
 `memory.py` adds local layered memory (SQLite `memory.db`, gitignored):
 working (last 7 chunks), episodic, semantic (facts/preferences),
 observation (synthesized user profile), entity graph (with aliases and
@@ -189,7 +196,7 @@ memory (`<layer>_vec` tables) and the knowledge base use it for cosine
 KNN when available, with an automatic in-memory fallback. The optional
 reranker uses `RERANK_URL=http://127.0.0.1:18063` and
 `RERANK_MODEL=qwen3-reranker`; unset `RERANK_URL` to disable it.
-Disable memory with `MEMORY_ENABLED=0`, move with `MEMORY_DB=path` in `.env`.
+Enable memory with `MEMORY_ENABLED=1`, move it with `MEMORY_DB=path` in `.env`.
 Tests: `python3 -m pytest tests/`.
 
 Background LLM extraction reuses the **same local Gemma 4 E4B server**:

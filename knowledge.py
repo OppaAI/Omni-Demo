@@ -514,12 +514,14 @@ class KnowledgeBase:
                     self.db.execute("DELETE FROM docs WHERE source=?", (rel,))
                 if changed:
                     pieces: list[dict] = []
+                    readable = []
                     for rel in changed:
                         try:
                             raw = (self.root / rel).read_text(
                                 encoding="utf-8", errors="replace")
                         except OSError:
                             continue
+                        readable.append(rel)
                         pieces.extend(self._parse_doc(rel, raw))
                     pairs = self._embed_pieces(pieces)
                     if pairs:
@@ -535,7 +537,7 @@ class KnowledgeBase:
                             self._set_meta("embed_model", model)
                             self._set_meta("embed_dim",
                                            str(len(pairs[0][0])))
-                    for rel in changed:
+                    for rel in readable:
                         self._delete_source(rel)
                         mtime, size = snap[rel]
                         self.db.execute(
