@@ -10,6 +10,7 @@ Browser mic --(WS /ws)--> relay.py --(HTTP input_audio)--> Gemma 4 E4B :18061 (l
                              ├─ SenseVoice (local ASR) -> user transcript bubble + language/tool routing
                              ├─ memory.py (memory.db: SQLite FTS5/graph) + knowledge.py (knowledge.db: Obsidian Markdown)
                              ├─ embeddings.py --> Voyage 4 Nano :18062 (llama-server, 2048-dim)
+                             ├─ rerank.py --> Qwen3-Reranker 0.6B Q8 :18063 (llama-server, yes/no logprob scoring)
                              ├─ tools: check_time, get_weather, search_knowledge
                              └─(HTTP /v1/audio/speech)--> Irodori v5 :18089 (speech serve)
                              <--(WS: heard + transcript + WAV)--- browser
@@ -29,6 +30,8 @@ knowledge base. Transcript streams as she thinks, audio follows per sentence.
 - `memory.py` — local layered personal memory (`memory.db`, SQLite + FTS5).
 - `embeddings.py` — shared local embedder: Voyage 4 Nano via `EMBED_URL`,
   with hashing fallback when the embedding server is down.
+- `rerank.py` — optional local cross-encoder client for memory/KB recall
+  (Qwen3-Reranker 0.6B Q8 via `RERANK_URL`; graceful fallback when down).
 - `knowledge.py` — curated Markdown/Obsidian archive (`knowledge.db`,
   SQLite + FTS5 + sqlite-vec, same embedding stack as memory).
 - `knowledge/` — drop Markdown notes here, or point `KNOWLEDGE_DIR` in `.env`
@@ -60,6 +63,7 @@ Everything needed at runtime lives inside this repo:
 models/gemma-4-e4b/gemma-4-E4B-it-Q4_0.gguf
 models/gemma-4-e4b/mmproj-gemma-4-E4B-it-Q8_0.gguf
 models/voyage-4-nano/voyage-4-nano-Q8_0.gguf
+models/qwen3-reranker/qwen3-reranker-0.6b-q8_0.gguf
 models/irodori/Irodori-TTS-1.3B-v5-Q8_0.gguf
 models/irodori/aiko.voice.gguf
 models/sensevoice/sense-voice-small-q8_0.gguf
@@ -121,7 +125,11 @@ Recall follows the Aiko-chan shape, kept light: sqlite-vec cosine KNN
 entity-graph spreading passes fused with reciprocal-rank fusion (plus
 emotion/salience and recency), then a temporal rerank that pulls strong
 hits newest-first; top 5 injected before the brain replies, each turn
-saved after the reply.
+saved after the reply. When `RERANK_URL` is set, an optional local
+Qwen3-Reranker 0.6B Q8 cross-encoder reorders a wider recall pool for
+both memory and knowledge search; Japanese queries keep the Voyage
+cross-lingual ranking because the reranker's JA→EN scoring is weaker,
+and failures silently keep the fused order.
 
 Memory lifecycle (single-user, local):
 
@@ -141,12 +149,16 @@ Memory lifecycle (single-user, local):
   keeping one canonical row, link graph and embedding.
 - **Reminders** — open prospective items due within 24h (or overdue) are
   surfaced in the prompt context even when no memory matches the query.
+- **Reflect (fact hygiene)** — same-Gemma background maintenance finds
+  semantically similar fact pairs and merges duplicates or supersedes
+  contradictions using reversible `superseded` rows; a fact change then
+  refreshes the observation profile. Disable with `MEMORY_REFLECT=0`.
 - **Observations (profile synthesis)** — Hindsight-style background
   profile: when semantic facts change, maintenance asks the same local
   Gemma for a short observation list grounded only in those facts and
   replaces stale observations. Disable with `MEMORY_OBSERVATIONS=0`.
 - **Maintenance** — the relay runs `consolidate` + stale-embedding repair
-  + `forget()` + observation synthesis at startup and every
+  + `forget()` + reflect + observation synthesis at startup and every
   `MEMORY_MAINTENANCE_INTERVAL_H` (default 12h); manual CLI:
   `python3 memory.py --maintenance`, or `--forget --dry-run`,
   `--reembed`, `--consolidate`.
@@ -158,8 +170,10 @@ embedder falls back to a local hashing embedding, so memory and the
 knowledge base keep working. `sqlite-vec` (in `requirements.txt`) is
 installed by `setup.sh`, which also checks FTS5 and `vec0` loading; both
 memory (`<layer>_vec` tables) and the knowledge base use it for cosine
-KNN when available, with an automatic in-memory fallback.
-Disable with `MEMORY_ENABLED=0`, move with `MEMORY_DB=path` in `.env`.
+KNN when available, with an automatic in-memory fallback. The optional
+reranker uses `RERANK_URL=http://127.0.0.1:18063` and
+`RERANK_MODEL=qwen3-reranker`; unset `RERANK_URL` to disable it.
+Disable memory with `MEMORY_ENABLED=0`, move with `MEMORY_DB=path` in `.env`.
 Tests: `python3 -m pytest tests/`.
 
 Background LLM extraction reuses the **same local Gemma 4 E4B server**:

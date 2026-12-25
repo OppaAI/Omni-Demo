@@ -218,9 +218,12 @@ class KnowledgeBase:
     """Obsidian/Markdown knowledge archive indexed in SQLite (like memory)."""
 
     def __init__(self, root: str | Path, db_path: str | Path | None = None,
-                 embedder: Embedder | None = None) -> None:
+                 embedder: Embedder | None = None, reranker=None) -> None:
         self.root = Path(root).expanduser()
         self.embedder = embedder or Embedder()
+        # Optional cross-encoder hook, same shape as memory's:
+        # reranker(query, hits) -> hits (dicts with a "text" field).
+        self.reranker = reranker
         self.db_path = str(db_path) if db_path else ":memory:"
         self.db = sqlite3.connect(self.db_path, check_same_thread=False)
         if self.db_path != ":memory:":
@@ -630,6 +633,7 @@ class KnowledgeBase:
                 if score >= _MIN_SCORE:
                     scored.append((score, ch))
             scored.sort(key=lambda p: p[0], reverse=True)
+            pool = top + 5 if self.reranker is not None else top
             hits: list[dict] = []
             per_source: dict[str, int] = {}
             for score, ch in scored:
@@ -644,9 +648,18 @@ class KnowledgeBase:
                     "text": ch["text"],
                     "score": round(score, 4),
                 })
-                if len(hits) >= top:
+                if len(hits) >= pool:
                     break
-            return hits
+            if self.reranker is not None and len(hits) > top:
+                try:  # a reranker failure keeps the fused order
+                    reranked = self.reranker(
+                        text, [{**h} for h in hits])
+                    hits = reranked[:top] if (
+                        isinstance(reranked, list) and reranked
+                    ) else hits[:top]
+                except Exception:  # noqa: BLE001
+                    hits = hits[:top]
+            return hits[:top]
 
     def results_text(self, query: str, top: int = 3) -> str:
         hits = self.search(query, top=top)

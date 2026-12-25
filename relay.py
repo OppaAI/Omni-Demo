@@ -45,6 +45,11 @@ try:
 except Exception:  # noqa: BLE001
     KnowledgeBase = None
 
+try:
+    from rerank import Reranker
+except Exception:  # noqa: BLE001
+    Reranker = None
+
 WS_PATH = "/ws"
 
 MIC_RATE = 24000       # mic-worklet posts 24 kHz mono
@@ -688,8 +693,8 @@ def serve_static(connection: ServerConnection, request, config: dict):
 
 def start_memory_maintenance(memory, config: dict, extractor=None,
                              log=print) -> None:
-    """Run consolidate/reembed/forget and profile synthesis at startup
-    and periodically."""
+    """Run consolidate/reembed/forget, reflect and profile synthesis at
+    startup and periodically."""
     try:
         interval_h = float(
             config.get("MEMORY_MAINTENANCE_INTERVAL_H", "12") or 12)
@@ -698,6 +703,9 @@ def start_memory_maintenance(memory, config: dict, extractor=None,
     interval = max(0.05, interval_h) * 3600.0
     observe = (extractor is not None and
                (config.get("MEMORY_OBSERVATIONS", "1") or "1").lower()
+               not in ("0", "false", "no", "off"))
+    reflect = (extractor is not None and
+               (config.get("MEMORY_REFLECT", "1") or "1").lower()
                not in ("0", "false", "no", "off"))
 
     def loop() -> None:
@@ -708,6 +716,13 @@ def start_memory_maintenance(memory, config: dict, extractor=None,
                     log(f"memory maintenance: {stats}", flush=True)
             except Exception as exc:  # noqa: BLE001 - never stop the loop
                 log(f"memory maintenance failed: {exc}", flush=True)
+            if reflect:
+                try:
+                    result = extractor.reflect()
+                    if result.get("supersede") or result.get("merge"):
+                        log(f"memory reflect: {result}", flush=True)
+                except Exception as exc:  # noqa: BLE001
+                    log(f"memory reflect failed: {exc}", flush=True)
             if observe:
                 try:
                     count = extractor.synthesize_observations()
@@ -726,9 +741,21 @@ async def main(host: str, port: int, config: dict) -> None:
                      config.get("IRODORI_VOICE", "aiko"))
     memory = None
     extractor = None
+    rerank_hook = None
+    if Reranker is not None and config.get("RERANK_URL"):
+        try:
+            rerank_hook = Reranker(
+                config.get("RERANK_URL", "http://127.0.0.1:18063"),
+                model=config.get("RERANK_MODEL", "qwen3-reranker"),
+            ).as_hook()
+            print(f"reranker ready ({config.get('RERANK_MODEL', 'qwen3-reranker')} @ "
+                  f"{config.get('RERANK_URL')})", flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print(f"reranker disabled: {exc}", flush=True)
     if MemoryStore is not None and config.get("MEMORY_ENABLED", "1") != "0":
         try:
-            memory = MemoryStore(config.get("MEMORY_DB", str(ROOT / "memory.db")))
+            memory = MemoryStore(config.get("MEMORY_DB", str(ROOT / "memory.db")),
+                                reranker=rerank_hook)
             print(f"memory ready ({memory.embedder.model})", flush=True)
             extractor = MemoryExtractor.from_config(memory, config)
             if extractor is not None:
@@ -744,7 +771,8 @@ async def main(host: str, port: int, config: dict) -> None:
                 "KNOWLEDGE_DIR", str(ROOT / "knowledge")))
             kb_db = os.path.expanduser(config.get(
                 "KNOWLEDGE_DB", str(ROOT / "knowledge.db")))
-            knowledge = KnowledgeBase(kb_dir, db_path=kb_db)
+            knowledge = KnowledgeBase(kb_dir, db_path=kb_db,
+                                     reranker=rerank_hook)
             print(f"knowledge ready ({knowledge.chunk_count} chunks from "
                   f"{kb_dir}, model {knowledge.embed_model}, sqlite-vec "
                   f"{'on' if knowledge._vec_ready else 'off'})", flush=True)

@@ -1,3 +1,4 @@
+import json
 import sys
 import time
 from pathlib import Path
@@ -530,3 +531,88 @@ def test_observations_profile_and_synthesis(tmp_path):
         "SELECT status FROM observation WHERE text LIKE '%jasmine%'"
     ).fetchone()
     assert old is not None and old[0] == "superseded"
+
+
+def test_similar_fact_pairs_uses_vec_knn(tmp_path):
+    mem = store(tmp_path)
+    if mem._vec_mod is None:
+        return  # needs sqlite-vec for the KNN pass
+    for text in ("User likes jasmine tea",
+                 "User likes jasmine tea."):  # differs only by period
+        mem.db.execute(
+            "INSERT INTO semantic (ts,kind,text,emotion,salience,"
+            "embedding,embed_model) VALUES (?,?,?,?,?,?,?)",
+            (time.time(), "fact", text, 0.0, 0.4,
+             json.dumps([1.0, 0.0, 0.0, 0.0]), "hash-256"))
+    mem.db.execute(
+        "INSERT INTO semantic (ts,kind,text,emotion,salience,"
+        "embedding,embed_model) VALUES (?,?,?,?,?,?,?)",
+        (time.time(), "fact", "User lives in Vancouver", 0.0, 0.4,
+         json.dumps([0.0, 1.0, 0.0, 0.0]), "hash-256"))  # orthogonal
+    mem.db.commit()
+    assert mem._rebuild_vec("hash-256", 4) == 3
+    pairs = mem.similar_fact_pairs(threshold=0.80)
+    assert len(pairs) == 1
+    a, b, sim = pairs[0]
+    assert {a.rstrip("."), b.rstrip(".")} == {"User likes jasmine tea"}
+    assert sim >= 0.99
+
+
+def test_reflect_merges_and_supersedes(tmp_path):
+    mem = store(tmp_path)
+    mem.add_semantic("User lives in Vancouver", kind="fact")
+    mem.add_semantic("User moved to Tokyo", kind="fact")
+    mem.add_semantic("User has a cat named Louis", kind="fact")
+    mem.add_semantic("Louis is a black cat", kind="fact")
+    mem.set_meta("obs_facts_hash", "stale-fingerprint")
+    mem.similar_fact_pairs = lambda **_kw: [  # monkeypatch the finder
+        ("User lives in Vancouver", "User moved to Tokyo", 0.91),
+        ("User has a cat named Louis", "Louis is a black cat", 0.88),
+    ]
+    content = _json.dumps({"actions": [
+        {"op": "supersede", "old": "User lives in Vancouver",
+         "new": "User moved to Tokyo"},
+        {"op": "merge",
+         "olds": ["User has a cat named Louis", "Louis is a black cat"],
+         "new": "User has a black cat named Louis"},
+    ]})
+
+    def transport(url, payload, headers, timeout):
+        assert "Similar fact pairs" in payload["messages"][1]["content"]
+        return {"choices": [{"message": {"content": content}}]}
+
+    ext = MemoryExtractor(mem, "http://127.0.0.1:18061", "fake-model",
+                          transport=transport, log=lambda *_: None)
+    result = ext.reflect()
+    assert result == {"pairs": 2, "supersede": 1, "merge": 1}
+    rows = {r[0]: (r[1], r[2]) for r in mem.db.execute(
+        "SELECT text,status,superseded_by FROM semantic")}
+    assert rows["User lives in Vancouver"][0] == "superseded"
+    assert rows["User has a cat named Louis"][0] == "superseded"
+    assert rows["Louis is a black cat"][0] == "superseded"
+    assert rows["User has a black cat named Louis"][0] == "active"
+    assert "User moved to Tokyo" in rows
+    # reflect invalidated the profile fingerprint so observe re-runs
+    assert mem.get_meta("obs_facts_hash") == ""
+    # a model that returns garbage never raises and changes nothing
+    bad = MemoryExtractor(mem, "http://127.0.0.1:18061", "fake-model",
+                          transport=_fake_transport("no json here"),
+                          log=lambda *_: None)
+    assert bad.reflect() == {"pairs": 0, "supersede": 0, "merge": 0}
+
+
+def test_context_for_reranks_a_wider_pool(tmp_path):
+    seen_sizes = []
+
+    def hook(_query, hits):
+        seen_sizes.append(len(hits))
+        # promote the last hit to the front, cut happens in context_for
+        return list(reversed(hits))
+
+    mem = MemoryStore(tmp_path / "memory.db", reranker=hook)
+    for i in range(15):
+        mem.add_semantic(f"User fact number {i}", kind="fact")
+    ctx = mem.context_for("User fact", top=5)
+    assert seen_sizes == [13]  # top + _RERANK_POOL_EXTRA pool
+    lines = [l for l in ctx.splitlines() if l.startswith("- ")]
+    assert len(lines) == 5  # cut back to top after reranking

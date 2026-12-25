@@ -49,6 +49,20 @@ echo "starting embeddings (Voyage 4 Nano :18062)..."
 PIDS+=($!)
 wait_health "http://127.0.0.1:18062/health" embeddings
 
+RERANKER_DIR="$MODELS/qwen3-reranker"
+if [ -f "$RERANKER_DIR/qwen3-reranker-0.6b-q8_0.gguf" ]; then
+    echo "starting reranker (Qwen3-Reranker 0.6B :18063)..."
+    # Served as a plain chat model: the pair scoring (yes/no logprobs)
+    # is done client-side in rerank.py — llama-server's --reranking
+    # endpoint builds the wrong prompt for this model family.
+    "$LLAMA_SERVER" \
+        -m "$RERANKER_DIR/qwen3-reranker-0.6b-q8_0.gguf" \
+        -a qwen3-reranker -ngl 99 -c 4096 -np 8 --jinja \
+        --port 18063 --host 127.0.0.1 > /tmp/omni-rerank.log 2>&1 &
+    PIDS+=($!)
+    wait_health "http://127.0.0.1:18063/health" reranker
+fi
+
 echo "starting her voice (Irodori v5 :18089)..."
 LD_LIBRARY_PATH="$BIN${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
     "$BIN/speech" serve \

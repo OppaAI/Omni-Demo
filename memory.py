@@ -41,6 +41,7 @@ WORKING_CHUNKS = 7          # Miller 7 +/- 2
 RECALL_TOP = 5
 RRF_K = 60                  # reciprocal-rank fusion constant
 _GRAPH_WEIGHT = 1.2         # entity-graph pass weight in the fusion
+_RERANK_POOL_EXTRA = 8      # recall a wider pool when a reranker is set
 
 # Forgetting curve (Ebbinghaus-style), adapted from Aiko-chan for one user.
 # score = (1 + log1p(access_count)) * 0.5 ** (days_since_access / H_eff)
@@ -754,6 +755,59 @@ class MemoryStore:
         return hashlib.sha256(
             "\n".join(facts).encode("utf-8")).hexdigest()
 
+    def similar_fact_pairs(self, threshold: float = 0.80,
+                           limit: int = 40) -> list[tuple[str, str, float]]:
+        """Active semantic facts whose stored embeddings are near
+        duplicates: candidates for reflect's merge/supersede decisions.
+        Uses the semantic_vec KNN index; empty without sqlite-vec."""
+        if self._vec_mod is None or not self._vec_ready:
+            return []
+        pairs: list[tuple[str, str, float]] = []
+        with self._lock:
+            try:
+                rows = self.db.execute(
+                    "SELECT id,text,embedding,embed_model FROM semantic"
+                    " WHERE status IS NULL OR status='active'").fetchall()
+            except sqlite3.Error:
+                return []
+            if len(rows) < 2:
+                return []
+            by_id = {int(r[0]): (r[1] or "") for r in rows}
+            seen: set[tuple[int, int]] = set()
+            for rid, text, emb, model in rows:
+                if (model or "") != self._vec_model:
+                    continue  # old embedder: different vector space
+                try:
+                    vec = json.loads(emb or "[]")
+                except (TypeError, json.JSONDecodeError):
+                    continue
+                if not isinstance(vec, list) or len(vec) != self._vec_dim:
+                    continue
+                try:
+                    k = min(6, len(rows))
+                    neighbours = self.db.execute(
+                        "SELECT rowid,distance FROM semantic_vec"
+                        " WHERE embedding MATCH ? AND k=?"
+                        " ORDER BY distance",
+                        (self._vec_mod.serialize_float32(vec), k)
+                    ).fetchall()
+                except (sqlite3.Error, AttributeError):
+                    continue
+                for nb, dist in neighbours:
+                    nb = int(nb)
+                    if nb == int(rid) or nb not in by_id:
+                        continue
+                    sim = 1.0 - float(dist)
+                    if sim < threshold:
+                        continue
+                    key = (min(int(rid), nb), max(int(rid), nb))
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    pairs.append((text, by_id[nb], round(sim, 3)))
+        pairs.sort(key=lambda p: p[2], reverse=True)
+        return pairs[:limit]
+
     def _entity_row_locked(self, name: str) -> dict | None:
         """Find an entity by canonical name or any alias (casefolded)."""
         folded = (name or "").strip().casefold()
@@ -1224,7 +1278,11 @@ class MemoryStore:
                  "overdue": float(r[1]) < now} for r in rows]
 
     def context_for(self, query: str, top: int = RECALL_TOP) -> str:
-        hits = self.recall(query, top=top)
+        # With a reranker, recall a wider pool so the cross-encoder can
+        # promote a strong hit that raw RRF left just outside the cut.
+        pool = (top + _RERANK_POOL_EXTRA
+                if self.reranker is not None else top)
+        hits = self.recall(query, top=pool)[:top]
         parts = []
         if hits:
             lines = "\n".join(f"- [{h['layer']}] {h['text']}"
@@ -1579,6 +1637,21 @@ a black cat named Louis." evidence is the number of facts supporting it
 contradicted or obsolete ones. If no facts exist, return empty list."""
 
 
+_REFLECT_PROMPT = """You maintain ONE user's long-term memory facts for a local voice companion.
+You are given pairs of semantically similar facts (possible duplicates or
+contradictions) and the full list of active facts.
+Return ONLY a JSON object, no prose:
+{"actions":[
+ {"op":"supersede","old":"exact obsolete fact text","new":"exact current fact text"},
+ {"op":"merge","olds":["exact fact text","exact fact text"],"new":"one merged fact"}]}
+Rules: "supersede" when one fact contradicts or outdates another (old =
+the obsolete side, new = the current side). "merge" when two facts overlap
+or duplicate each other and become one clearer statement. Use EXACT texts
+from the lists, never invented ones. Only include high-confidence
+actions; when unsure, omit. If there is nothing to fix, return
+{"actions":[]}."""
+
+
 def extract_endpoint(url: str) -> str:
     """Accept a server base, a /v1 base, or the full endpoint."""
     url = url.strip().rstrip("/")
@@ -1771,6 +1844,72 @@ class MemoryExtractor:
             self.store.set_meta("obs_facts_hash", fingerprint)
         self.log(f"memory observe: {count} observations")
         return count
+
+    def reflect(self, pairs=None, threshold: float = 0.80,
+                limit: int = 40) -> dict:
+        """Background fact hygiene with the same local model: merge
+        duplicate facts and supersede contradictions found among
+        semantically similar fact pairs. Reversible (superseded rows
+        stay on disk) and best-effort; never raises."""
+        try:
+            if pairs is None:
+                pairs = self.store.similar_fact_pairs(
+                    threshold=threshold, limit=limit)
+            facts = self.store.active_facts(300)
+            if not pairs:
+                return {"pairs": 0, "supersede": 0, "merge": 0}
+            lines = ["Similar fact pairs (possible duplicates or "
+                     "contradictions):"]
+            for old, new, sim in pairs[:limit]:
+                lines.append(f"- {old[:160]!r} <-> {new[:160]!r}"
+                             f" (similarity {sim:.2f})")
+            lines.append("All active facts:")
+            lines.extend(f"- {fact[:240]}" for fact in facts)
+            payload = {
+                "model": self.model,
+                "temperature": 0,
+                "max_tokens": self.max_tokens,
+                "messages": [
+                    {"role": "system", "content": _REFLECT_PROMPT},
+                    {"role": "user", "content": "\n".join(lines)},
+                ],
+            }
+            if self.disable_thinking:
+                payload["chat_template_kwargs"] = {
+                    "enable_thinking": False}
+            headers = {"Content-Type": "application/json"}
+            if self.api_key:
+                headers["Authorization"] = f"Bearer {self.api_key}"
+            resp = self.transport(self.endpoint, payload, headers,
+                                  self.timeout)
+            content = resp["choices"][0]["message"]["content"]
+            data = parse_extraction(content)
+            applied = {"supersede": 0, "merge": 0}
+            for action in _items(data.get("actions")):
+                op = action.get("op")
+                if op == "supersede":
+                    old = _str(action.get("old"), 300)
+                    new = _str(action.get("new"), 300)
+                    if old and new and self.store.supersede_fact(old, new):
+                        applied["supersede"] += 1
+                elif op == "merge":
+                    olds = [_str(o, 300) for o in action.get("olds")
+                            if isinstance(o, str)][:5]
+                    new = _str(action.get("new"), 300)
+                    if new and len(olds) >= 2:
+                        self.store.add_semantic(new)
+                        merged = [self.store.supersede_fact(o, new)
+                                  for o in olds]
+                        if any(merged):
+                            applied["merge"] += 1
+            if any(applied.values()):
+                # Facts changed: force the observation profile refresh.
+                self.store.set_meta("obs_facts_hash", "")
+            self.log(f"memory reflect: pairs={len(pairs)} {applied}")
+            return {"pairs": len(pairs), **applied}
+        except Exception as exc:  # noqa: BLE001 - hygiene is best-effort
+            self.log(f"memory reflect failed: {exc}")
+            return {"pairs": 0, "supersede": 0, "merge": 0}
 
     @staticmethod
     def _http_transport(url, payload, headers, timeout):

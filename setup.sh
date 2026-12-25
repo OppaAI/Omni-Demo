@@ -97,6 +97,14 @@ if [ ! -f "$EMBED_DIR/voyage-4-nano-Q8_0.gguf" ]; then
         voyage-4-nano-Q8_0.gguf --local-dir "$EMBED_DIR"
 fi
 
+# --- reranker: Qwen3-Reranker 0.6B Q8 (local, for memory + knowledge) -----
+RERANKER_DIR="$MODELS/qwen3-reranker"
+mkdir -p "$RERANKER_DIR"
+if [ ! -f "$RERANKER_DIR/qwen3-reranker-0.6b-q8_0.gguf" ]; then
+    "$HF" download dean2155/Qwen3-Reranker-0.6B-Q8_0-GGUF \
+        qwen3-reranker-0.6b-q8_0.gguf --local-dir "$RERANKER_DIR"
+fi
+
 # --- TTS: speech.cpp binary + Irodori v5 Q8_0 ----------------------------
 mkdir -p "$BIN" "$IRODORI_DIR" "$SENSEVOICE_DIR"
 if [ ! -x "$BIN/speech" ]; then
@@ -170,6 +178,8 @@ IRODORI_URL=http://127.0.0.1:18089
 IRODORI_VOICE=aiko
 EMBED_URL=http://127.0.0.1:18062
 EMBED_MODEL=voyage-4-nano
+RERANK_URL=http://127.0.0.1:18063
+RERANK_MODEL=qwen3-reranker
 PORT=8092
 SOUL_FILE=$ROOT/SOUL.md
 KNOWLEDGE_DIR=$ROOT/knowledge
