@@ -130,15 +130,23 @@ Disable with `MEMORY_ENABLED=0`, move with `MEMORY_DB=path` in `.env`.
 Nightly consolidation (episodic -> semantic):
 `python3 memory.py --consolidate`. Tests: `python3 -m pytest tests/`.
 
-Optional background LLM extraction (off by default): set
-`MEMORY_EXTRACT_URL` + `MEMORY_EXTRACT_MODEL` in `.env` to a local
-OpenAI-compatible endpoint (the brain's llama-server works, or a small
-model). Each turn is queued after the reply and extracted on a worker
-thread during/after TTS, never blocking the reply: facts/preferences
--> semantic, people/things -> entity graph, how-to -> procedural,
-reminders -> prospective, with emotion/salience scores. Episodic stays
-the raw immutable source; duplicates are ignored, failures are logged
-and leave the turn unextracted.
+Background LLM extraction reuses the **same local Gemma 4 E4B server**:
+
+```bash
+MEMORY_EXTRACT_URL=http://127.0.0.1:18061
+MEMORY_EXTRACT_MODEL=gemma-4-E4B-it
+MEMORY_EXTRACT_MAX_TOKENS=512
+```
+
+Each turn is queued after the reply and extracted on a worker thread
+during/after TTS, never blocking the reply; thinking is disabled and the
+current date is supplied so relative dates become `YYYY-MM-DD`. It writes
+facts/preferences -> semantic, people/things/links -> entity graph,
+reusable how-to -> procedural, reminders/appointments -> prospective,
+with emotion/salience scores. Episodic stays the raw immutable source;
+duplicates are ignored, failures are logged and leave the turn
+unextracted. `MEMORY_EXTRACT_DISABLE_THINKING=0` keeps model thinking on
+for endpoints that need it.
 
 ## Knowledge base (Obsidian archive / "second brain")
 

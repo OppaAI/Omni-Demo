@@ -115,6 +115,9 @@ def _fake_transport(content):
     def transport(url, payload, headers, timeout):
         assert url.endswith("/v1/chat/completions")
         assert payload["model"] == "fake-model"
+        assert payload["max_tokens"] == 512
+        assert payload["chat_template_kwargs"] == {"enable_thinking": False}
+        assert "Today is " in payload["messages"][1]["content"]
         return {"choices": [{"message": {"content": content}}]}
     return transport
 
@@ -150,6 +153,12 @@ def test_extraction_writes_all_layers_episodic_immutable(tmp_path):
     row = mem.db.execute(
         "SELECT kind,notes FROM entity WHERE name='Louis'").fetchone()
     assert row == ("cat", "black park cat")
+    # Smaller local models sometimes return steps as a list; join them.
+    mem.apply_extraction({"procedural": [
+        {"name": "make coffee", "steps": ["grind beans", "brew"]}]})
+    row = mem.db.execute(
+        "SELECT steps FROM procedural WHERE name='make coffee'").fetchone()
+    assert row == ("grind beans; brew",)
 
 
 def test_extraction_failure_never_blocks_or_corrupts(tmp_path):

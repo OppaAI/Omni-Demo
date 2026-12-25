@@ -174,6 +174,10 @@ PORT=8092
 SOUL_FILE=$ROOT/SOUL.md
 KNOWLEDGE_DIR=$ROOT/knowledge
 KNOWLEDGE_DB=$ROOT/knowledge.db
+# Background memory extraction reuses the local Gemma server.
+MEMORY_EXTRACT_URL=http://127.0.0.1:18061
+MEMORY_EXTRACT_MODEL=gemma-4-E4B-it
+MEMORY_EXTRACT_MAX_TOKENS=512
 EOF
     echo "wrote $ROOT/.env"
 fi

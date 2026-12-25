@@ -689,7 +689,11 @@ class MemoryStore:
                 counts["link"] += 1
         for item in _items(data.get("procedural")):
             name = _str(item.get("name"), 80)
-            steps = _str(item.get("steps"), 500)
+            raw_steps = item.get("steps")
+            if isinstance(raw_steps, (list, tuple)):
+                raw_steps = "; ".join(
+                    s.strip() for s in raw_steps if isinstance(s, str))
+            steps = _str(raw_steps, 500)
             if name and steps and self.add_procedural(name, steps):
                 counts["procedural"] += 1
         for item in _items(data.get("prospective")):
@@ -743,15 +747,22 @@ Return ONLY a JSON object, no prose, with these keys:
  "entities":[{"name":"...","kind":"person|cat|place|thing","notes":"..."}],
  "links":[{"src":"...","dst":"...","relation":"..."}],
  "procedural":[{"name":"...","steps":"..."}],
- "prospective":[{"text":"...","due":"ISO date or null"}],
+ "prospective":[{"text":"...","due":"YYYY-MM-DD or null"}],
  "emotion":0.0,"salience":0.0}
 Rules: only what the USER stated or clearly implied about themselves,
 their preferences, people/things in their life, how-to knowledge they
 taught, or future reminders/intents. Facts and preferences go in
-semantic (write them as standalone statements, e.g. "User likes
-jasmine tea"). Do not extract the assistant's claims, small talk,
-questions, or anything uncertain. Empty lists when nothing qualifies.
-emotion/salience are 0..1 for the turn."""
+semantic as short standalone statements (e.g. "User likes jasmine
+tea"); do not split one entity's description into many duplicate facts.
+Entities are people/pets/places/things that matter, with concise notes;
+links connect related entities. procedural is ONLY reusable how-to
+skills the user taught (e.g. "make tea") with steps as one string;
+never put one-off events or appointments there - those are prospective.
+Today's date is given in the user message: convert relative dates
+(e.g. "next Monday") to YYYY-MM-DD in due. Do not extract the
+assistant's claims, small talk, questions, or anything uncertain.
+Empty lists when nothing qualifies. emotion/salience are 0..1 for the
+turn (0 is fine)."""
 
 
 def extract_endpoint(url: str) -> str:
@@ -788,7 +799,8 @@ class MemoryExtractor:
 
     def __init__(self, store: MemoryStore, url: str, model: str,
                  api_key: str = "", timeout: float = 60.0,
-                 transport=None, log=print):
+                 transport=None, log=print, max_tokens: int = 512,
+                 disable_thinking: bool = True):
         self.store = store
         self.endpoint = extract_endpoint(url)
         self.model = model
@@ -796,6 +808,8 @@ class MemoryExtractor:
         self.timeout = timeout
         self.transport = transport or self._http_transport
         self.log = log
+        self.max_tokens = max_tokens
+        self.disable_thinking = disable_thinking
         self._q: queue.Queue = queue.Queue(maxsize=64)
         self._thread = threading.Thread(target=self._worker, daemon=True)
         self._thread.start()
@@ -810,9 +824,17 @@ class MemoryExtractor:
             timeout = float(config.get("MEMORY_EXTRACT_TIMEOUT") or 60)
         except ValueError:
             timeout = 60.0
+        try:
+            max_tokens = int(config.get("MEMORY_EXTRACT_MAX_TOKENS") or 512)
+        except ValueError:
+            max_tokens = 512
+        disable_thinking = (config.get(
+            "MEMORY_EXTRACT_DISABLE_THINKING", "1") or "1").lower() not in (
+                "0", "false", "no", "off")
         return cls(store, url, model,
                    api_key=(config.get("MEMORY_EXTRACT_API_KEY") or ""),
-                   timeout=timeout)
+                   timeout=timeout, max_tokens=max_tokens,
+                   disable_thinking=disable_thinking)
 
     def submit(self, episodic_id: int | None, user_text: str,
                reply_text: str) -> bool:
@@ -836,15 +858,20 @@ class MemoryExtractor:
 
     def extract_turn(self, episodic_id: int | None, user_text: str,
                      reply_text: str) -> dict:
+        today = time.strftime("%Y-%m-%d")
         payload = {
             "model": self.model,
             "temperature": 0,
+            "max_tokens": self.max_tokens,
             "messages": [
                 {"role": "system", "content": _EXTRACT_PROMPT},
                 {"role": "user",
-                 "content": f"User: {user_text}\nAssistant: {reply_text}"},
+                 "content": f"Today is {today}.\nUser: {user_text}\n"
+                            f"Assistant: {reply_text}"},
             ],
         }
+        if self.disable_thinking:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
