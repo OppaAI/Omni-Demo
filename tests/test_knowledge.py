@@ -83,3 +83,56 @@ def test_missing_directory_is_empty(tmp_path):
     assert kb.chunk_count == 0
     assert kb.search("anything") == []
     assert kb.context_for("anything") == ""
+
+
+class FakeEmbedder:
+    """Tiny deterministic embedder to exercise the vector / sqlite-vec path."""
+
+    model = "fake-vec"
+
+    def __init__(self):
+        self.embed_many_calls = 0
+
+    def _vec(self, text):
+        low = text.lower()
+        if "park" in low:
+            return [1.0, 0.0, 0.0, 0.0]
+        if "hour" in low or "open" in low:
+            return [0.0, 1.0, 0.0, 0.0]
+        if "refund" in low or "return" in low:
+            return [0.0, 0.0, 1.0, 0.0]
+        return [0.0, 0.0, 0.0, 1.0]
+
+    def embed_with_model(self, text):
+        return self._vec(text), self.model
+
+    def embed_many_with_model(self, texts):
+        self.embed_many_calls += 1
+        return [(self._vec(t), self.model) for t in texts]
+
+
+def test_persistent_sqlite_index_and_vector_search(tmp_path):
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "parking.md").write_text(
+        "# Parking\nVisitor parking is behind the building.\n",
+        encoding="utf-8")
+    (vault / "hours.md").write_text(
+        "# Hours\nWe open from 9 to 18.\n", encoding="utf-8")
+    db = tmp_path / "knowledge.db"
+    emb = FakeEmbedder()
+    kb = KnowledgeBase(vault, db_path=db, embedder=emb)
+    assert kb.embed_model == "fake-vec"
+    hits = kb.search("where do visitors park")
+    assert hits and hits[0]["source"] == "parking.md"
+    assert kb.search("quantum chromodynamics") == []
+    if kb._vec_ready:
+        assert kb._vec_dim == 4
+
+    # Reopening the same index must reuse stored chunks/vectors.
+    emb2 = FakeEmbedder()
+    kb2 = KnowledgeBase(vault, db_path=db, embedder=emb2)
+    assert emb2.embed_many_calls == 0
+    assert kb2.chunk_count == 2
+    hits = kb2.search("opening hours")
+    assert hits and hits[0]["source"] == "hours.md"

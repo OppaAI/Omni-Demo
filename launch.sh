@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# launch.sh — start brain (Gemma :18061) + her voice (Irodori :18089) + relay (:8092).
+# launch.sh — start brain (Gemma :18061) + embeddings (Voyage :18062)
+# + her voice (Irodori :18089) + relay (:8092).
 # Everything lives under this repo's models/ and bin/ (see setup.sh).
 # Ctrl-C stops everything it started.
 set -euo pipefail
@@ -11,6 +12,7 @@ MODELS="${MODELS:-$ROOT/models}"
 BIN="${BIN:-$ROOT/bin}"
 LLAMA_SERVER="${LLAMA_SERVER:-$BIN/llama/llama-server}"
 GEMMA_DIR="${GEMMA_DIR:-$MODELS/gemma-4-e4b}"
+EMBED_DIR="$MODELS/voyage-4-nano"
 IRODORI_DIR="$MODELS/irodori"
 PORT="${PORT:-8092}"
 
@@ -38,6 +40,14 @@ echo "starting Gemma 4 E4B brain (:18061)..."
     --port 18061 --host 127.0.0.1 > /tmp/omni-gemma.log 2>&1 &
 PIDS+=($!)
 wait_health "http://127.0.0.1:18061/health" gemma
+
+echo "starting embeddings (Voyage 4 Nano :18062)..."
+"$LLAMA_SERVER" \
+    -m "$EMBED_DIR/voyage-4-nano-Q8_0.gguf" \
+    --embedding --pooling mean -ngl 99 -c 4096 \
+    --port 18062 --host 127.0.0.1 > /tmp/omni-embed.log 2>&1 &
+PIDS+=($!)
+wait_health "http://127.0.0.1:18062/health" embeddings
 
 echo "starting her voice (Irodori v5 :18089)..."
 LD_LIBRARY_PATH="$BIN${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \

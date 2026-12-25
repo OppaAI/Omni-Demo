@@ -8,7 +8,8 @@ what you said next to Aiko's reply.
 ```
 Browser mic --(WS /ws)--> relay.py --(HTTP input_audio)--> Gemma 4 E4B :18061 (llama-server)
                              ├─ SenseVoice (local ASR) -> user transcript bubble + language/tool routing
-                             ├─ memory.py (SQLite FTS5/graph) + knowledge.py (Markdown/Obsidian)
+                             ├─ memory.py (memory.db: SQLite FTS5/graph) + knowledge.py (knowledge.db: Obsidian Markdown)
+                             ├─ embeddings.py --> Voyage 4 Nano :18062 (llama-server, 2048-dim)
                              ├─ tools: check_time, get_weather, search_knowledge
                              └─(HTTP /v1/audio/speech)--> Irodori v5 :18089 (speech serve)
                              <--(WS: heard + transcript + WAV)--- browser
@@ -25,8 +26,11 @@ knowledge base. Transcript streams as she thinks, audio follows per sentence.
   `aiko` voice profile, runs tools/memory/knowledge.
 - `SOUL.md` — her persona and delivery-tag menu (loaded from the repo;
   `USER_NAME` is substituted from `.env`).
-- `memory.py` — local layered memory (SQLite, stdlib only).
-- `knowledge.py` — local Markdown/Obsidian knowledge base (stdlib only).
+- `memory.py` — local layered personal memory (`memory.db`, SQLite + FTS5).
+- `embeddings.py` — shared local embedder: Voyage 4 Nano via `EMBED_URL`,
+  with hashing fallback when the embedding server is down.
+- `knowledge.py` — curated Markdown/Obsidian archive (`knowledge.db`,
+  SQLite + FTS5 + sqlite-vec, same embedding stack as memory).
 - `knowledge/` — drop Markdown notes here, or point `KNOWLEDGE_DIR` in `.env`
   at an Obsidian vault.
 - `index.html` — hold-to-talk page + Three.js avatar (`Aiko.vrm`). Your
@@ -35,9 +39,10 @@ knowledge base. Transcript streams as she thinks, audio follows per sentence.
 - `setup.sh` — installs system/Python dependencies, downloads all weights
   into `models/`, puts binaries in `bin/`, builds the `aiko` voice profile,
   writes `.env`.
-- `launch.sh` — starts brain + TTS + relay, Ctrl-C stops all three.
-- `run.sh` — relay only (assumes brain/TTS already running).
-- `models/`, `bin/`, `.venv/`, `.env`, `memory.db` — local only, gitignored.
+- `launch.sh` — starts brain + embeddings + TTS + relay, Ctrl-C stops all.
+- `run.sh` — relay only (assumes brain/embeddings/TTS already running).
+- `models/`, `bin/`, `.venv/`, `.env`, `memory.db`, `knowledge.db` — local
+  only, gitignored.
 
 ## Installation
 
@@ -46,7 +51,7 @@ venv, `ffmpeg`, `curl`, `unzip`, `git`, `cmake`, `make`, `g++`.
 
 ```bash
 ./setup.sh        # installs deps, downloads models to models/, builds bin/, writes .env
-./launch.sh       # brain + TTS + relay
+./launch.sh       # brain + embeddings + TTS + relay
 ```
 
 Everything needed at runtime lives inside this repo:
@@ -54,6 +59,7 @@ Everything needed at runtime lives inside this repo:
 ```
 models/gemma-4-e4b/gemma-4-E4B-it-Q4_0.gguf
 models/gemma-4-e4b/mmproj-gemma-4-E4B-it-Q8_0.gguf
+models/voyage-4-nano/voyage-4-nano-Q8_0.gguf
 models/irodori/Irodori-TTS-1.3B-v5-Q8_0.gguf
 models/irodori/aiko.voice.gguf
 models/sensevoice/sense-voice-small-q8_0.gguf
@@ -73,7 +79,7 @@ REF_WAV=/path/to/recording.wav ./setup.sh
 ## Run
 
 ```bash
-./launch.sh       # starts all three, prints http://localhost:8092
+./launch.sh       # starts brain + embeddings + TTS + relay, prints http://localhost:8092
 ```
 
 Manual:
@@ -86,13 +92,18 @@ Manual:
   -ngl 99 -c 8192 --flash-attn on --jinja \
   --cache-type-k q8_0 --cache-type-v q8_0 --port 18061 --host 127.0.0.1
 
-# 2. her voice (Irodori v5, speech.cpp)
+# 2. embeddings (Voyage 4 Nano)
+./bin/llama/llama-server \
+  -m models/voyage-4-nano/voyage-4-nano-Q8_0.gguf \
+  --embedding --pooling mean -ngl 99 -c 4096 --port 18062 --host 127.0.0.1
+
+# 3. her voice (Irodori v5, speech.cpp)
 LD_LIBRARY_PATH=bin ./bin/speech serve \
   models/irodori/Irodori-TTS-1.3B-v5-Q8_0.gguf \
   --add-voice aiko=models/irodori/aiko.voice.gguf \
   --port 18089 --host 127.0.0.1
 
-# 3. relay
+# 4. relay
 ./.venv/bin/python relay.py --port 8092
 ```
 
@@ -109,10 +120,13 @@ spreading passes fused with reciprocal-rank fusion (plus emotion/salience
 and recency), then a temporal rerank that pulls strong hits newest-first;
 top 5 injected before the brain replies, each turn saved after the reply.
 
-**Dependencies:** none beyond Python's stdlib — SQLite with FTS5 ships with
-Python 3.12, and embeddings are a local hashing embedder (no cloud, no
-model download, no pip package). `setup.sh` checks FTS5 support at install
-time. Disable with `MEMORY_ENABLED=0`, move with `MEMORY_DB=path` in `.env`.
+**Dependencies:** Python's stdlib SQLite with FTS5, plus the local
+Voyage 4 Nano embedding server (`EMBED_URL=http://127.0.0.1:18062`,
+started by `launch.sh`). If the embedding server is unavailable the shared
+embedder falls back to a local hashing embedding, so memory and the
+knowledge base keep working. `sqlite-vec` (in `requirements.txt`) is
+installed by `setup.sh`, which also checks FTS5 and `vec0` loading.
+Disable with `MEMORY_ENABLED=0`, move with `MEMORY_DB=path` in `.env`.
 Nightly consolidation (episodic -> semantic):
 `python3 memory.py --consolidate`. Tests: `python3 -m pytest tests/`.
 
@@ -126,12 +140,14 @@ reminders -> prospective, with emotion/salience scores. Episodic stays
 the raw immutable source; duplicates are ignored, failures are logged
 and leave the turn unextracted.
 
-## Knowledge base
+## Knowledge base (Obsidian archive / "second brain")
 
-`knowledge.py` indexes Markdown notes locally (an Obsidian vault works
+The knowledge base is the **curated reference archive** — company/visitor
+info, policies, FAQs — kept as Markdown notes (an Obsidian vault works
 as-is: frontmatter, `[[wikilinks]]`, nested folders; `.obsidian/` is
-ignored). Put notes in `knowledge/` or set `KNOWLEDGE_DIR=/path/to/vault`
-in `.env`. Notes can be English or Japanese, one topic per file or heading:
+ignored). Put notes in `knowledge/` or point `KNOWLEDGE_DIR` in `.env` at
+an Obsidian vault. Notes can be English or Japanese, one topic per file or
+heading:
 
 ```markdown
 ---
@@ -146,6 +162,20 @@ Monday to Friday, 9:00-18:00.
 Free visitor parking behind the building.
 ```
 
+`knowledge.py` uses the **same mechanism as memory**: the shared Voyage 4
+Nano embeddings (`embeddings.py`), a persistent SQLite index
+(`knowledge.db`) with FTS5/BM25 keyword search, and sqlite-vec cosine KNN
+(falling back to an in-memory cosine scan if the extension is missing).
+The Markdown vault stays the source of truth: files are the archive you
+edit in Obsidian, and only changed notes are re-embedded.
+
+Memory vs knowledge base: `memory.db` is Aiko's personal/conversational
+memory (what was said, facts about you, entity graph); `knowledge.db` is
+the company/visitor document archive. They are separate stores so chat
+memory never leaks into visitor answers, but both feed the same prompt
+and shared embedder. Think of the KB as the curated "second brain" /
+front-desk handbook rather than a second copy of her memories.
+
 - Every turn automatically injects the top matching excerpts into her
   prompt, and Gemma can also call the `search_knowledge` tool for company,
   visitor, hours, or policy questions. She is told to answer only from the
@@ -154,8 +184,8 @@ Free visitor parking behind the building.
   reloads automatically (no restart needed).
 - Try retrieval from the CLI:
   `./.venv/bin/python knowledge.py "visitor parking"`
-- Disable with `KNOWLEDGE_ENABLED=0`. No extra packages are required
-  (stdlib only, works in English and Japanese).
+- Disable with `KNOWLEDGE_ENABLED=0`, move the index with
+  `KNOWLEDGE_DB=path` in `.env`.
 
 ## TTS backend note
 
@@ -168,8 +198,10 @@ voice identity, `aiko` voice cloned from her reference recording.
 - **Google DeepMind** — Gemma 4 models (weights under the Gemma Terms of Use).
 - **Aratako** — [Irodori-TTS](https://github.com/Aratako/Irodori-TTS) (MIT code; see model cards for weight terms) and the Semantic-DACVAE codec.
 - **nyosegawa** — [speech.cpp](https://github.com/nyosegawa/speech.cpp) (MIT), the C++/ggml Irodori runtime used here.
-- **ggml-org** — [llama.cpp](https://github.com/ggml-org/llama.cpp) brain runtime.
+- **ggml-org** — [llama.cpp](https://github.com/ggml-org/llama.cpp) brain and embedding runtime.
+- **MongoDB / Voyage AI** — Voyage 4 Nano embedding model (Apache-2.0).
 - **lovemefan** — [SenseVoice.cpp](https://github.com/lovemefan/SenseVoice.cpp) and the GGUF conversions used for local ASR (SenseVoice model by FunAudioLLM/Alibaba).
+- **asg017** — [sqlite-vec](https://github.com/asg017/sqlite-vec) vector search extension (MIT/Apache-2.0).
 
 This relay code is released under the Apache License 2.0 (see `LICENSE`).
 Model weights are **not** in this repo and remain under their own terms.

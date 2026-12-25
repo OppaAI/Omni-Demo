@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
 # setup.sh — install every dependency and put everything under this repo:
-#   models/  brain (Gemma 4 E4B), voice (Irodori v5 Q8), voice profile
-#            (aiko.voice.gguf), ASR (SenseVoice) and the voice reference wav
+#   models/  brain (Gemma 4 E4B), embeddings (Voyage 4 Nano), voice
+#            (Irodori v5 Q8), voice profile (aiko.voice.gguf), ASR
+#            (SenseVoice) and the voice reference wav
 #   bin/     llama-server, speech (speech.cpp), sense-voice-main
 # Idempotent: existing files are kept. Overridable via env vars:
-#   MODELS, BIN, REF_WAV, SPEECH_VERSION, LLAMA_RELEASE, GEMMA_DIR.
+#   MODELS, BIN, REF_WAV, SPEECH_VERSION, LLAMA_RELEASE, GEMMA_DIR, EMBED_DIR.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODELS="${MODELS:-$ROOT/models}"
 BIN="${BIN:-$ROOT/bin}"
 GEMMA_DIR="${GEMMA_DIR:-$MODELS/gemma-4-e4b}"
+EMBED_DIR="${EMBED_DIR:-$MODELS/voyage-4-nano}"
 IRODORI_DIR="$MODELS/irodori"
 SENSEVOICE_DIR="$MODELS/sensevoice"
 REF_WAV="${REF_WAV:-$MODELS/aiko.wav}"
@@ -64,12 +66,19 @@ if [ ! -x "$HF" ]; then
     exit 1
 fi
 
-# Memory uses only Python's stdlib sqlite3; verify FTS5 is compiled in.
+# Memory/knowledge index uses Python's stdlib sqlite3 (FTS5) plus the
+# sqlite-vec extension (installed from requirements.txt) for vector KNN.
 "$ROOT/.venv/bin/python" - <<'PY'
 import sqlite3
+import sqlite_vec
 db = sqlite3.connect(":memory:")
+db.enable_load_extension(True)
+sqlite_vec.load(db)
+db.enable_load_extension(False)
 db.execute("CREATE VIRTUAL TABLE t USING fts5(x)")
-print(f"memory: sqlite {sqlite3.sqlite_version} with FTS5 — no extra packages needed")
+db.execute("CREATE VIRTUAL TABLE v USING vec0(e float[2] distance_metric=cosine)")
+print(f"memory/knowledge: sqlite {sqlite3.sqlite_version} + FTS5 + "
+      f"sqlite-vec {db.execute('select vec_version()').fetchone()[0]}")
 PY
 
 # --- brain models: Gemma 4 E4B ------------------------------------------
@@ -79,6 +88,13 @@ if [ ! -f "$GEMMA_DIR/gemma-4-E4B-it-Q4_0.gguf" ] || \
     "$HF" download ggml-org/gemma-4-E4B-it-GGUF \
         gemma-4-E4B-it-Q4_0.gguf mmproj-gemma-4-E4B-it-Q8_0.gguf \
         --local-dir "$GEMMA_DIR"
+fi
+
+# --- embedding model: Voyage 4 Nano (local, for memory + knowledge) ------
+mkdir -p "$EMBED_DIR"
+if [ ! -f "$EMBED_DIR/voyage-4-nano-Q8_0.gguf" ]; then
+    "$HF" download MongoDB/voyage-4-nano-GGUF \
+        voyage-4-nano-Q8_0.gguf --local-dir "$EMBED_DIR"
 fi
 
 # --- TTS: speech.cpp binary + Irodori v5 Q8_0 ----------------------------
@@ -152,9 +168,12 @@ BRAIN=gemma
 GEMMA_URL=http://127.0.0.1:18061
 IRODORI_URL=http://127.0.0.1:18089
 IRODORI_VOICE=aiko
+EMBED_URL=http://127.0.0.1:18062
+EMBED_MODEL=voyage-4-nano
 PORT=8092
 SOUL_FILE=$ROOT/SOUL.md
 KNOWLEDGE_DIR=$ROOT/knowledge
+KNOWLEDGE_DB=$ROOT/knowledge.db
 EOF
     echo "wrote $ROOT/.env"
 fi

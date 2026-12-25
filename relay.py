@@ -706,9 +706,12 @@ async def main(host: str, port: int, config: dict) -> None:
         try:
             kb_dir = os.path.expanduser(config.get(
                 "KNOWLEDGE_DIR", str(ROOT / "knowledge")))
-            knowledge = KnowledgeBase(kb_dir)
+            kb_db = os.path.expanduser(config.get(
+                "KNOWLEDGE_DB", str(ROOT / "knowledge.db")))
+            knowledge = KnowledgeBase(kb_dir, db_path=kb_db)
             print(f"knowledge ready ({knowledge.chunk_count} chunks from "
-                  f"{kb_dir})", flush=True)
+                  f"{kb_dir}, model {knowledge.embed_model}, sqlite-vec "
+                  f"{'on' if knowledge._vec_ready else 'off'})", flush=True)
         except Exception as exc:  # noqa: BLE001
             print(f"knowledge disabled: {exc}", flush=True)
     brain = GemmaBrain(

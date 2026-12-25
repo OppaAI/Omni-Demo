@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Local layered memory for the omni relay. Stdlib only by default.
+"""Local layered memory for the omni relay.
 
 Layers: working (last 7 chunks, in RAM), episodic (events: what was
 said, when), semantic (facts/preferences), entity (people/things +
 links), procedural (skills/how-to), prospective (reminders/intents).
 
-Embeddings use a local hashing embedding (token + character n-grams).
-There is no heavy dependency (Python stdlib sqlite3/FTS5 only) and
-nothing leaves the machine. Storage is one SQLite file.
+Embeddings use the local Voyage 4 Nano server when EMBED_URL is set
+(falling back to a stdlib hashing embedding if it is unreachable).
+There is no heavy dependency (Python stdlib sqlite3/FTS5 + urllib) and
+nothing leaves the machine. Storage is one SQLite file. The curated
+Markdown knowledge base lives separately in knowledge.py / knowledge.db.
 
 Recall follows the Aiko-chan shape, kept light: three candidate
 passes (vector KNN, FTS5/BM25 keyword, entity-graph spreading) fused
@@ -18,7 +20,6 @@ is required; an optional reranker callable can be injected.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import os
@@ -31,11 +32,14 @@ import time
 from collections import deque
 from pathlib import Path
 
+from embeddings import (HASH_MODEL as _HASH_MODEL, REMOTE_MIN_COSINE,
+                        Embedder, cosine as _cosine,
+                        hash_embedding)
+
 WORKING_CHUNKS = 7          # Miller 7 +/- 2
 RECALL_TOP = 5
 RRF_K = 60                  # reciprocal-rank fusion constant
 _GRAPH_WEIGHT = 1.2         # entity-graph pass weight in the fusion
-_HASH_DIM = 256
 _STOPWORDS = frozenset(
     "a an and are as at be by do does for from how i in is it me my "
     "of on or that the to was what when where who why with you your "
@@ -82,36 +86,8 @@ def _mentions_name(text: str, name: str) -> bool:
                      text) is not None
 
 
-def hash_embedding(text: str, dim: int = _HASH_DIM) -> list[float]:
-    vec = [0.0] * dim
-    toks = _tokens(text)
-    grams = toks + [a + b for a, b in zip(toks, toks[1:])]
-    for gram in grams:
-        digest = hashlib.md5(gram.encode("utf-8")).digest()
-        idx = int.from_bytes(digest[:4], "little") % dim
-        vec[idx] += 1.0 if digest[4] % 2 == 0 else -1.0
-    norm = math.sqrt(sum(v * v for v in vec)) or 1.0
-    return [v / norm for v in vec]
-
-
-def _cosine(a: list[float], b: list[float]) -> float:
-    if not a or len(a) != len(b):
-        return 0.0
-    return sum(x * y for x, y in zip(a, b))
-
-
-class Embedder:
-    """Fully local hashing embedder (no network, no extra packages)."""
-
-    def __init__(self) -> None:
-        self.model = "hash-256"
-
-    def embed(self, text: str) -> list[float]:
-        return hash_embedding(text)
-
-    def embed_with_model(self, text: str) -> tuple[list[float], str]:
-        """Vector plus the backend that actually produced it."""
-        return hash_embedding(text), self.model
+# Embedder, hash_embedding and _cosine live in embeddings.py (imported above
+# and re-exported here for existing callers/tests).
 
 
 _SCHEMA = """
@@ -456,12 +432,13 @@ class MemoryStore:
             add("entity", row_id, f"{name} ({kind}) {notes}".strip(),
                 ts, 0.4,
                 json.dumps(hash_embedding(name + " " + notes))
-                if self.embedder.model == "hash-256" else "[]")
+                if self.embedder.model == _HASH_MODEL else "[]")
         return cand
 
     def _vector_pass(self, cand: dict, query: str) -> None:
-        qvec = self.embedder.embed(query)
+        qvec, qmodel = self.embedder.embed_with_model(query)
         qtoks = set(_tokens(query))
+        min_rel = 0.05 if qmodel == _HASH_MODEL else REMOTE_MIN_COSINE
         ranked = []
         for item in cand.values():
             try:
@@ -473,7 +450,7 @@ class MemoryStore:
                 toks = set(_tokens(item["text"]))
                 rel = len(qtoks & toks) / max(len(qtoks | toks), 1)
             item["relevance"] = rel
-            if rel > 0.05:
+            if rel > min_rel:
                 ranked.append(item)
         ranked.sort(key=lambda i: i["relevance"], reverse=True)
         for rank, item in enumerate(ranked):
