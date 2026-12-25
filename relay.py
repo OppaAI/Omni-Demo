@@ -690,7 +690,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     cfg = load_env()
-    cfg.setdefault("SOUL_FILE", "~/Aiko-chan/persona/SOUL.md")
+    cfg.setdefault("SOUL_FILE", str(pathlib.Path(__file__).resolve().parent / "SOUL.md"))
     cfg.setdefault("USER_NAME", "Oppa")
     cfg.setdefault("IRODORI_URL", "http://127.0.0.1:18089")
     cfg.setdefault("IRODORI_VOICE", "rei")
