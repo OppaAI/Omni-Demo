@@ -4,7 +4,13 @@ logs/
 .env
 *.onnx
 *.gguf
+*.wav
 voices/
+models/
+bin/
+build/
 fbank_lfr_cmvn_feature*.json
 memory.db
 memory.db-*
+knowledge.db
+knowledge.db-*

@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 # launch.sh — start brain (Gemma :18061) + her voice (Irodori :18089) + relay (:8092).
+# Everything lives under this repo's models/ and bin/ (see setup.sh).
 # Ctrl-C stops everything it started.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 set -a; [ -f "$ROOT/.env" ] && . "$ROOT/.env"; set +a
 
-LLAMA_SERVER="${LLAMA_SERVER:-$HOME/llama.cpp-upstream/build/bin/llama-server}"
-GEMMA_DIR="${GEMMA_DIR:-$HOME/Downloads/models/gemma-4-e4b}"
-SPEECH_DIR="${SPEECH_DIR:-$HOME/speech-cpp}"
+MODELS="${MODELS:-$ROOT/models}"
+BIN="${BIN:-$ROOT/bin}"
+LLAMA_SERVER="${LLAMA_SERVER:-$BIN/llama/llama-server}"
+GEMMA_DIR="${GEMMA_DIR:-$MODELS/gemma-4-e4b}"
+IRODORI_DIR="$MODELS/irodori"
 PORT="${PORT:-8092}"
 
 PIDS=()
@@ -18,9 +21,9 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-wait_health() {  # url, name
-    for _ in $(seq 1 30); do
-        curl -s -m 2 "$1" >/dev/null && return 0
+wait_health() {  # url, name (HTTP 200 only; llama-server answers 503 while loading)
+    for _ in $(seq 1 60); do
+        curl -fs -m 2 "$1" >/dev/null && return 0
         sleep 2
     done
     echo "timed out waiting for $2 ($1)" >&2; exit 1
@@ -36,10 +39,11 @@ echo "starting Gemma 4 E4B brain (:18061)..."
 PIDS+=($!)
 wait_health "http://127.0.0.1:18061/health" gemma
 
-echo "starting her voice (Irodori PDD4 :18089)..."
-"$SPEECH_DIR/bin/speech" serve \
-    "$SPEECH_DIR/models/Irodori-TTS-1.3B-PDD-4step-v5-Q4_K.gguf" \
-    --add-voice rei="$SPEECH_DIR/models/rei.voice.gguf" \
+echo "starting her voice (Irodori v5 :18089)..."
+LD_LIBRARY_PATH="$BIN${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+    "$BIN/speech" serve \
+    "$IRODORI_DIR/Irodori-TTS-1.3B-v5-Q8_0.gguf" \
+    --add-voice aiko="$IRODORI_DIR/aiko.voice.gguf" \
     --port 18089 --host 127.0.0.1 > /tmp/omni-tts.log 2>&1 &
 PIDS+=($!)
 wait_health "http://127.0.0.1:18089/health" irodori

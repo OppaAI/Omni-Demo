@@ -1,71 +1,162 @@
 #!/usr/bin/env bash
-# setup.sh — download models, install speech.cpp, build her voice, write .env.
-# Idempotent: existing files are kept. Paths overridable via env vars.
+# setup.sh — install every dependency and put everything under this repo:
+#   models/  brain (Gemma 4 E4B), voice (Irodori v5 Q8), voice profile
+#            (aiko.voice.gguf), ASR (SenseVoice) and the voice reference wav
+#   bin/     llama-server, speech (speech.cpp), sense-voice-main
+# Idempotent: existing files are kept. Overridable via env vars:
+#   MODELS, BIN, REF_WAV, SPEECH_VERSION, LLAMA_RELEASE, GEMMA_DIR.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-GEMMA_DIR="${GEMMA_DIR:-$HOME/Downloads/models/gemma-4-e4b}"
-SPEECH_DIR="${SPEECH_DIR:-$HOME/speech-cpp}"
-REI_WAV="${REI_WAV:-$HOME/Aiko-chan/assets/rei.wav}"
+MODELS="${MODELS:-$ROOT/models}"
+BIN="${BIN:-$ROOT/bin}"
+GEMMA_DIR="${GEMMA_DIR:-$MODELS/gemma-4-e4b}"
+IRODORI_DIR="$MODELS/irodori"
+SENSEVOICE_DIR="$MODELS/sensevoice"
+REF_WAV="${REF_WAV:-$MODELS/aiko.wav}"
+SPEECH_VERSION="${SPEECH_VERSION:-0.20.0}"
+LLAMA_RELEASE="${LLAMA_RELEASE:-b13708}"
 
-for tool in python3 ffmpeg curl hf unzip; do
-    command -v "$tool" >/dev/null || { echo "missing prerequisite: $tool" >&2; exit 1; }
-done
+# --- system prerequisites (install via apt when missing) ----------------
+missing=()
+need_cmd() {
+    local cmd="$1" pkg="$2"
+    command -v "$cmd" >/dev/null 2>&1 || missing+=("$pkg")
+}
+need_cmd python3 python3
+need_cmd curl curl
+need_cmd unzip unzip
+need_cmd git git
+need_cmd cmake cmake
+need_cmd make make
+need_cmd g++ g++
+need_cmd ffmpeg ffmpeg
+need_cmd ffprobe ffmpeg
+if ! python3 -c 'import venv' >/dev/null 2>&1; then
+    missing+=("python3-venv")
+fi
+if [ "${#missing[@]}" -gt 0 ]; then
+    mapfile -t pkgs < <(printf '%s\n' "${missing[@]}" | sort -u)
+    if command -v apt-get >/dev/null 2>&1; then
+        SUDO=""
+        [ "$(id -u)" -ne 0 ] && SUDO="sudo"
+        echo "installing system packages: ${pkgs[*]}"
+        $SUDO apt-get update -qq
+        $SUDO apt-get install -y -qq "${pkgs[@]}"
+    else
+        echo "missing prerequisites: ${pkgs[*]} (install them with your package manager)" >&2
+        exit 1
+    fi
+fi
 
-# --- brain models (Gemma 4 E4B) ---
+# --- python env (relay + huggingface downloader) ------------------------
+if [ ! -x "$ROOT/.venv/bin/python" ]; then
+    python3 -m venv "$ROOT/.venv"
+fi
+"$ROOT/.venv/bin/python" -m pip install -q --upgrade pip >/dev/null 2>&1 || true
+"$ROOT/.venv/bin/python" -m pip install -q -r "$ROOT/requirements.txt"
+if ! "$ROOT/.venv/bin/python" -m pip show huggingface_hub >/dev/null 2>&1; then
+    "$ROOT/.venv/bin/python" -m pip install -q huggingface_hub
+fi
+HF="$ROOT/.venv/bin/hf"
+if [ ! -x "$HF" ]; then
+    echo "hf CLI not found in .venv (huggingface_hub install failed?)" >&2
+    exit 1
+fi
+
+# Memory uses only Python's stdlib sqlite3; verify FTS5 is compiled in.
+"$ROOT/.venv/bin/python" - <<'PY'
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.execute("CREATE VIRTUAL TABLE t USING fts5(x)")
+print(f"memory: sqlite {sqlite3.sqlite_version} with FTS5 — no extra packages needed")
+PY
+
+# --- brain models: Gemma 4 E4B ------------------------------------------
 mkdir -p "$GEMMA_DIR"
-if [ ! -f "$GEMMA_DIR/gemma-4-E4B-it-Q4_0.gguf" ]; then
-    hf download ggml-org/gemma-4-E4B-it-GGUF \
+if [ ! -f "$GEMMA_DIR/gemma-4-E4B-it-Q4_0.gguf" ] || \
+   [ ! -f "$GEMMA_DIR/mmproj-gemma-4-E4B-it-Q8_0.gguf" ]; then
+    "$HF" download ggml-org/gemma-4-E4B-it-GGUF \
         gemma-4-E4B-it-Q4_0.gguf mmproj-gemma-4-E4B-it-Q8_0.gguf \
         --local-dir "$GEMMA_DIR"
 fi
 
-# --- TTS: speech.cpp binary + PDD4 model ---
-mkdir -p "$SPEECH_DIR/bin" "$SPEECH_DIR/models"
-if [ ! -x "$SPEECH_DIR/bin/speech" ]; then
-    curl -sL -o /tmp/speech-vulkan.zip \
-        "https://github.com/nyosegawa/speech.cpp/releases/download/v0.20.0/speech-0.20.0-linux-x64-vulkan.zip"
-    unzip -o -q /tmp/speech-vulkan.zip -d "$SPEECH_DIR/bin"
+# --- TTS: speech.cpp binary + Irodori v5 Q8_0 ----------------------------
+mkdir -p "$BIN" "$IRODORI_DIR" "$SENSEVOICE_DIR"
+if [ ! -x "$BIN/speech" ]; then
+    tmp="$(mktemp -d)"
+    curl -fsSL -o "$tmp/speech.zip" \
+        "https://github.com/nyosegawa/speech.cpp/releases/download/v${SPEECH_VERSION}/speech-${SPEECH_VERSION}-linux-x64-vulkan.zip"
+    unzip -o -q "$tmp/speech.zip" -d "$BIN"
+    rm -rf "$tmp"
 fi
-if [ ! -f "$SPEECH_DIR/models/Irodori-TTS-1.3B-PDD-4step-v5-Q4_K.gguf" ]; then
-    hf download sakasegawa/Irodori-TTS-v5-Small-PDD-4step-GGUF \
-        Irodori-TTS-1.3B-PDD-4step-v5-Q4_K.gguf \
-        --local-dir "$SPEECH_DIR/models"
+if [ ! -f "$IRODORI_DIR/Irodori-TTS-1.3B-v5-Q8_0.gguf" ]; then
+    "$HF" download sakasegawa/Irodori-TTS-v5-Small-GGUF \
+        Irodori-TTS-1.3B-v5-Q8_0.gguf \
+        --local-dir "$IRODORI_DIR"
 fi
 
-# --- her voice (<=120 s reference; original file never modified) ---
-if [ ! -f "$SPEECH_DIR/models/rei.voice.gguf" ]; then
-    [ -f "$REI_WAV" ] || { echo "reference voice not found: $REI_WAV" >&2; exit 1; }
-    DUR="$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$REI_WAV")"
-    SRC="$REI_WAV"
+# --- her voice profile (built once from a <=120 s reference recording) --
+if [ ! -f "$IRODORI_DIR/aiko.voice.gguf" ]; then
+    if [ ! -f "$REF_WAV" ]; then
+        echo "voice reference not found: $REF_WAV" >&2
+        echo "put her reference recording there or run: REF_WAV=/path/to/recording.wav ./setup.sh" >&2
+        exit 1
+    fi
+    DUR="$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$REF_WAV")"
+    SRC="$REF_WAV"
     if awk -v d="$DUR" 'BEGIN{exit !(d>120)}'; then
-        SRC="$SPEECH_DIR/models/rei_trim.wav"
-        ffmpeg -y -v error -i "$REI_WAV" -t 100 "$SRC"
+        SRC="$IRODORI_DIR/aiko_trim.wav"
+        ffmpeg -y -v error -i "$REF_WAV" -t 100 "$SRC"
         echo "reference is ${DUR}s > 120s cap - using a 100s trimmed copy (original untouched)"
     fi
-    "$SPEECH_DIR/bin/speech" voice irodori-tts-v5-pdd4 "$SRC" \
-        "$SPEECH_DIR/models/rei.voice.gguf"
+    LD_LIBRARY_PATH="$BIN${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        "$BIN/speech" voice "$IRODORI_DIR/Irodori-TTS-1.3B-v5-Q8_0.gguf" \
+        "$SRC" "$IRODORI_DIR/aiko.voice.gguf"
 fi
 
-# --- python env ---
-if [ ! -x "$ROOT/.venv/bin/python" ]; then
-    python3 -m venv "$ROOT/.venv"
-    "$ROOT/.venv/bin/pip" install -q -r "$ROOT/requirements.txt" faster-whisper
+# --- ASR: SenseVoice binary + model (local, for user transcripts) --------
+if [ ! -x "$BIN/sense-voice-main" ]; then
+    src="$ROOT/build/SenseVoice.cpp"
+    if [ ! -d "$src/.git" ]; then
+        mkdir -p "$ROOT/build"
+        git clone --depth 1 https://github.com/lovemefan/SenseVoice.cpp.git "$src"
+    fi
+    git -C "$src" submodule update --init --recursive --depth 1
+    cmake -S "$src" -B "$src/build" -DCMAKE_BUILD_TYPE=Release
+    cmake --build "$src/build" -j "$(nproc)"
+    built="$(find "$src/build" -type f -name sense-voice-main | head -n 1)"
+    install -m 0755 "$built" "$BIN/sense-voice-main"
+fi
+if [ ! -f "$SENSEVOICE_DIR/sense-voice-small-q8_0.gguf" ]; then
+    "$HF" download lovemefan/sense-voice-gguf \
+        sense-voice-small-q8_0.gguf --local-dir "$SENSEVOICE_DIR"
 fi
 
-# --- .env defaults ---
+# --- brain runtime: llama-server ----------------------------------------
+if [ ! -x "$BIN/llama/llama-server" ]; then
+    if [ -x "$HOME/llama.cpp-upstream/build/bin/llama-server" ]; then
+        ln -sfn "$HOME/llama.cpp-upstream/build/bin" "$BIN/llama"
+    else
+        mkdir -p "$BIN/llama"
+        curl -fsSL \
+            "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_RELEASE}/llama-${LLAMA_RELEASE}-bin-ubuntu-vulkan-x64.tar.gz" \
+            | tar xz -C "$BIN/llama" --strip-components=1
+    fi
+fi
+
+# --- .env defaults (do not overwrite an existing .env) -------------------
 if [ ! -f "$ROOT/.env" ]; then
-    cat > "$ROOT/.env" <<'EOF'
+    cat > "$ROOT/.env" <<EOF
 BRAIN=gemma
 GEMMA_URL=http://127.0.0.1:18061
-TTS=irodori
 IRODORI_URL=http://127.0.0.1:18089
-IRODORI_VOICE=rei
-MIOTTS_URL=http://127.0.0.1:18089
-MIOTTS_REF=aiko
+IRODORI_VOICE=aiko
 PORT=8092
+SOUL_FILE=$ROOT/SOUL.md
+KNOWLEDGE_DIR=$ROOT/knowledge
 EOF
     echo "wrote $ROOT/.env"
 fi
 
-echo "setup complete. Run ./launch.sh"
+echo "setup complete (models in $MODELS, binaries in $BIN). Run ./launch.sh"

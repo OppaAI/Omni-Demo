@@ -5,10 +5,9 @@ Layers: working (last 7 chunks, in RAM), episodic (events: what was
 said, when), semantic (facts/preferences), entity (people/things +
 links), procedural (skills/how-to), prospective (reminders/intents).
 
-Embeddings: voyage-4-nano when the optional `voyageai` package and
-VOYAGE_API_KEY are present, else a local hashing embedding (token +
-character n-grams). No heavy dependency is required and nothing
-leaves the machine in the default path. Storage is one SQLite file.
+Embeddings use a local hashing embedding (token + character n-grams).
+There is no heavy dependency (Python stdlib sqlite3/FTS5 only) and
+nothing leaves the machine. Storage is one SQLite file.
 
 Recall follows the Aiko-chan shape, kept light: three candidate
 passes (vector KNN, FTS5/BM25 keyword, entity-graph spreading) fused
@@ -102,33 +101,17 @@ def _cosine(a: list[float], b: list[float]) -> float:
 
 
 class Embedder:
-    """voyage-4-nano if available, else local hashing. Never raises."""
+    """Fully local hashing embedder (no network, no extra packages)."""
 
     def __init__(self) -> None:
         self.model = "hash-256"
-        self._client = None
-        if os.getenv("VOYAGE_API_KEY"):
-            try:
-                import voyageai  # optional, not in requirements
-
-                self._client = voyageai.Client()
-                self.model = "voyage-4-nano"
-            except Exception:  # noqa: BLE001 - fall back to local
-                self._client = None
 
     def embed(self, text: str) -> list[float]:
-        return self.embed_with_model(text)[0]
+        return hash_embedding(text)
 
     def embed_with_model(self, text: str) -> tuple[list[float], str]:
         """Vector plus the backend that actually produced it."""
-        if self._client is not None:
-            try:
-                result = self._client.embed(
-                    [text], model=self.model, input_type="document")
-                return list(result.embeddings[0]), self.model
-            except Exception:  # noqa: BLE001 - local fallback per call
-                pass
-        return hash_embedding(text), "hash-256"
+        return hash_embedding(text), self.model
 
 
 _SCHEMA = """

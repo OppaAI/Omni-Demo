@@ -10,19 +10,15 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
-import io
 import json
 import os
 import pathlib
 import queue
 import re
-import ssl
 import time
 import threading
 import subprocess
-import sys
 import tempfile
-import wave
 import urllib.request
 from pathlib import Path
 
@@ -36,22 +32,29 @@ INDEX = ROOT / "index.html"
 VOICE_DIR = ROOT / "voices"
 MIC_WORKLET = ROOT / "mic-worklet.js"
 VRM_FILE = ROOT / "Aiko.vrm"
+BIN_DIR = ROOT / "bin"
+MODELS_DIR = ROOT / "models"
 
 try:
     from memory import MemoryExtractor, MemoryStore
 except Exception:  # noqa: BLE001
     MemoryStore = MemoryExtractor = None
 
+try:
+    from knowledge import KnowledgeBase
+except Exception:  # noqa: BLE001
+    KnowledgeBase = None
+
 WS_PATH = "/ws"
 
 MIC_RATE = 24000       # mic-worklet posts 24 kHz mono
 THINKER_RATE = 16000   # thinker audio frontend is 16 kHz
 
-SENSEVOICE_BIN = os.getenv("SENSEVOICE_BIN",
-                           os.path.expanduser("~/sensevoice-cpp/build/bin/sense-voice-main"))
+SENSEVOICE_BIN = os.getenv(
+    "SENSEVOICE_BIN", str(BIN_DIR / "sense-voice-main"))
 SENSEVOICE_MODEL = os.getenv(
     "SENSEVOICE_MODEL",
-    os.path.expanduser("~/sensevoice-cpp/models/sense-voice-small-q8_0.gguf"))
+    str(MODELS_DIR / "sensevoice" / "sense-voice-small-q8_0.gguf"))
 
 # --------------------------------------------------------------------------
 # config
@@ -71,7 +74,7 @@ def load_env() -> dict:
 
 
 def load_system_prompt(config: dict) -> str:
-    """Persona: Aiko-chan's SOUL.md when present, else the distilled fallback.
+    """Persona: the repo's SOUL.md when present, else the distilled fallback.
 
     SOUL.md carries her emotion/tag guidance; the distilled text is the
     hedge-safe core the small brain follows reliably.
@@ -106,13 +109,11 @@ def load_system_prompt(config: dict) -> str:
         "Oppa lives in Vancouver, BC. Whenever he asks about the time or "
         "the weather, call the check_time / get_weather tools and answer "
         "from their results - never guess a temperature or a city. "
+        "For company, visitor, or policy questions, use the provided "
+        "knowledge base excerpts or call search_knowledge - never invent "
+        "facts. "
         "Keep your speech plain."
     )
-
-
-def _ssl_unverified():
-    """Context for the omni server's self-signed cert."""
-    return ssl._create_unverified_context()
 
 
 # --------------------------------------------------------------------------
@@ -146,7 +147,7 @@ def pcm24_to_wav16(pcm: bytes) -> bytes:
 
 
 def sanitize(text: str) -> str:
-    """Strip emoji/markup that choke the TTS (same idea as Aiko-chan's speak.py).
+    """Strip emoji/markup that choke the TTS.
     Irodori delivery/event tags ([...] and <tag>...</tag>) are kept on purpose.
     """
     text = re.sub(r"\*+", "", text)
@@ -174,15 +175,28 @@ TOOLS = [
         "parameters": {"type": "object",
                        "properties": {"city": {"type": "string"}},
                        "required": ["city"]}}},
+    {"type": "function", "function": {
+        "name": "search_knowledge",
+        "description": "Search Aiko's local knowledge base (company info, "
+                       "visitor information, hours, policies, FAQ) and "
+                       "return the most relevant excerpts.",
+        "parameters": {"type": "object",
+                       "properties": {"query": {"type": "string"}},
+                       "required": ["query"]}}},
 ]
 
 
-def run_tool(name: str, arguments: dict) -> str:
+def run_tool(name: str, arguments: dict, knowledge=None) -> str:
     """Execute a local tool; returns a short text result for the model."""
     try:
         if name == "check_time":
             from datetime import datetime, timezone
             return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+        if name == "search_knowledge":
+            if knowledge is None:
+                return "error: no knowledge base is configured"
+            query = (arguments.get("query") or "").strip()
+            return knowledge.results_text(query, top=3)
         if name == "get_weather":
             import difflib
             city = (arguments.get("city") or "").strip()
@@ -245,11 +259,12 @@ class GemmaBrain:
     """
 
     def __init__(self, base: str, system: str, memory=None,
-                 extractor=None):
+                 extractor=None, knowledge=None):
         self.base = base.rstrip("/")
         self.system = system
         self.memory = memory
         self.extractor = extractor
+        self.knowledge = knowledge
         self.history: list = []
         # Memory saves run on one background worker so embedding/SQLite
         # latency never delays the spoken reply.
@@ -276,13 +291,14 @@ class GemmaBrain:
             if resp.status != 200:
                 raise RuntimeError(f"gemma server not healthy: {resp.status}")
 
-    def iter_pieces(self, pcm24: bytes):
+    def iter_pieces(self, pcm24: bytes, said: str | None = None):
         """Yield incremental reply text pieces (SSE from llama-server)."""
         wav16 = pcm24_to_wav16(pcm24)
         audio_b64 = base64.b64encode(wav16).decode()
         # ASR transcript anchors tool-routing on the text path (audio-only
         # turns make Gemma answer from its audio prior without calling).
-        said = transcribe(pcm24)
+        if said is None:
+            said = transcribe(pcm24)
         # Reply in the SAME language as the spoken turn (Gemma defaults
         # to English otherwise, whatever the question language).
         # Hard two-way rule: Japanese audio -> Japanese, anything else -> English.
@@ -296,21 +312,34 @@ class GemmaBrain:
             "[gasp, alarmed]", "[long breathy sigh]", "[calm, gentle]",
             "[drowsy, warm]", "[soft trembling sad]", "[giggle]",
             "[excited, bubbly]", "[teasing, wink]", "[sorry, soft]"])
+        said_text = said_display(said)
         mem_ctx = ""
-        if self.memory is not None and said:
+        if self.memory is not None and said_text:
             try:
-                mem_ctx = self.memory.context_for(said)
+                mem_ctx = self.memory.context_for(said_text)
             except Exception:  # noqa: BLE001 - memory never blocks a turn
                 mem_ctx = ""
+        kb_ctx = ""
+        kb_rule = ""
+        if self.knowledge is not None:
+            kb_rule = (" For company, visitor, or policy questions, call "
+                       "search_knowledge and answer only from the knowledge "
+                       "base results - never invent facts.")
+            if said_text:
+                try:
+                    kb_ctx = self.knowledge.context_for(said_text)
+                except Exception:  # noqa: BLE001 - KB never blocks a turn
+                    kb_ctx = ""
         if said:
-            prompt = (mem_ctx + f"The person just said: {said!r} "
+            prompt = (kb_ctx + mem_ctx + f"The person just said: {said!r} "
                       f"(transcribed from the audio; suggested delivery "
                       f"this turn: {_suggest}). Reply as Aiko in "
                       "character: short, spoken-style, 2-4 sentences, "
-                      "no lists or markup." + lang_rule)
+                      "no lists or markup." + kb_rule + lang_rule)
         else:
-            prompt = ("Reply as Aiko in character: short, spoken-style, "
-                      "2-4 sentences, no lists or markup." + lang_rule)
+            prompt = (kb_ctx + "Reply as Aiko in character: short, "
+                      "spoken-style, 2-4 sentences, no lists or markup."
+                      + kb_rule + lang_rule)
         content = [
             {"type": "input_audio",
              "input_audio": {"data": audio_b64, "format": "wav"}},
@@ -417,7 +446,8 @@ class GemmaBrain:
                                              "arguments": json.dumps(tool_args)}}]})
                     messages.append({"role": "tool", "tool_call_id": tid,
                                      "content": json.dumps(
-                                         run_tool(tool_name, tool_args))})
+                                         run_tool(tool_name, tool_args,
+                                                  knowledge=self.knowledge))})
                     continue
                 break
             messages.append({"role": "assistant", "content": "".join(pieces) or None,
@@ -431,7 +461,7 @@ class GemmaBrain:
                     args = json.loads(c["args"]) if c["args"] else {}
                 except json.JSONDecodeError:
                     args = {}
-                result = run_tool(c["name"], args)
+                result = run_tool(c["name"], args, knowledge=self.knowledge)
                 messages.append({"role": "tool", "tool_call_id": c["id"],
                                  "content": json.dumps(result)})
         # Working memory: last 7 chunks (Miller 7 +/- 2).
@@ -473,10 +503,14 @@ class IrodoriTTS:
             return resp.read()
 
 
+def said_display(said: str) -> str:
+    """Transcript without SenseVoice's leading language tag ([en]/[ja]/...)."""
+    return re.sub(r"^\[[a-z]{2}\]\s*", "", (said or "").strip()).strip()
+
+
 def transcribe(pcm24: bytes) -> str:
-    """User's speech -> text (language auto) for tool-routing + input bubble.
-    Best-effort (empty = skip). Bypasses faster-whisper's file decode path
-    (broken av.open kwarg) by feeding a numpy array directly.
+    """User's speech -> '[lang] text' via the local SenseVoice binary.
+    Best-effort (empty = skip).
     """
     try:
         wav16 = pcm24_to_wav16(pcm24)
@@ -522,9 +556,6 @@ def transcribe(pcm24: bytes) -> str:
         return ""
 
 
-_WHISPER = None
-
-
 # --------------------------------------------------------------------------
 # websocket session
 
@@ -553,15 +584,20 @@ async def page_turn(conn, config, tts, brain) -> None:
     if not buf:
         return
     await conn.send(json.dumps({"type": "status", "status": "thinking…"}))
+    # Transcribe once with SenseVoice: show the user's words in their bubble
+    # and pass the same transcript to the brain (language rule + tools).
+    said = await asyncio.to_thread(transcribe, bytes(buf))
+    heard = said_display(said)
+    await conn.send(json.dumps({"type": "heard", "text": heard or "…"}))
 
-    # Stream reply text from omni piece-by-piece; each complete sentence is
-    # handed to the TTS immediately so speech starts long before the reply ends.
+    # Stream reply text from the brain; each sentence is handed to the TTS
+    # after the final text is settled.
     loop = asyncio.get_running_loop()
     piece_q: "asyncio.Queue" = asyncio.Queue()
 
     def producer() -> None:
         try:
-            for piece in brain.iter_pieces(bytes(buf)):
+            for piece in brain.iter_pieces(bytes(buf), said=said):
                 loop.call_soon_threadsafe(piece_q.put_nowait, ("piece", piece))
         except Exception as exc:  # noqa: BLE001
             import traceback; traceback.print_exc()
@@ -652,7 +688,7 @@ def serve_static(connection: ServerConnection, request, config: dict):
 
 async def main(host: str, port: int, config: dict) -> None:
     tts = IrodoriTTS(config.get("IRODORI_URL", "http://127.0.0.1:18089"),
-                     config.get("IRODORI_VOICE", "rei"))
+                     config.get("IRODORI_VOICE", "aiko"))
     memory = None
     extractor = None
     if MemoryStore is not None and config.get("MEMORY_ENABLED", "1") != "0":
@@ -665,11 +701,22 @@ async def main(host: str, port: int, config: dict) -> None:
                       f"{extractor.endpoint})", flush=True)
         except Exception as exc:  # noqa: BLE001
             print(f"memory disabled: {exc}", flush=True)
+    knowledge = None
+    if KnowledgeBase is not None and config.get("KNOWLEDGE_ENABLED", "1") != "0":
+        try:
+            kb_dir = os.path.expanduser(config.get(
+                "KNOWLEDGE_DIR", str(ROOT / "knowledge")))
+            knowledge = KnowledgeBase(kb_dir)
+            print(f"knowledge ready ({knowledge.chunk_count} chunks from "
+                  f"{kb_dir})", flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print(f"knowledge disabled: {exc}", flush=True)
     brain = GemmaBrain(
         config.get("GEMMA_URL", "http://127.0.0.1:18061"),
         config.get("SYSTEM", ""),
         memory=memory,
         extractor=extractor,
+        knowledge=knowledge,
     )
     await asyncio.to_thread(brain.init)
     print(f"brain ready ({type(brain).__name__})", flush=True)
@@ -693,7 +740,7 @@ if __name__ == "__main__":
     cfg.setdefault("SOUL_FILE", str(pathlib.Path(__file__).resolve().parent / "SOUL.md"))
     cfg.setdefault("USER_NAME", "Oppa")
     cfg.setdefault("IRODORI_URL", "http://127.0.0.1:18089")
-    cfg.setdefault("IRODORI_VOICE", "rei")
+    cfg.setdefault("IRODORI_VOICE", "aiko")
     cfg.setdefault("GEMMA_URL", "http://127.0.0.1:18061")
     cfg.setdefault("INSTRUCTIONS", "You are a friendly voice assistant.")
     cfg["SYSTEM"] = load_system_prompt(cfg)
