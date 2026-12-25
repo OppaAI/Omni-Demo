@@ -86,6 +86,22 @@ REF_WAV=/path/to/recording.wav ./setup.sh
 ./launch.sh       # starts brain + embeddings + TTS + relay, prints http://localhost:8092
 ```
 
+By default `launch.sh` starts the local native Gemma brain on `:18061`.
+To use the Docker llama.cpp GPU server instead, start it first and set
+`GEMMA_EXTERNAL=1` in `.env` (the relay and memory extraction then use
+`GEMMA_URL` / `MEMORY_EXTRACT_URL`, currently `http://127.0.0.1:18061`):
+
+```bash
+docker run -d --name omni-gemma --gpus "device=1" \
+  --env CUDA_VISIBLE_DEVICES=0 -p 127.0.0.1:18061:8080 \
+  -v "$PWD/models:/models:ro" --restart unless-stopped \
+  ghcr.io/ggml-org/llama.cpp:server-cuda \
+  -m /models/gemma-4-e4b/gemma-4-E4B-it-Q4_0.gguf \
+  --mmproj /models/gemma-4-e4b/mmproj-gemma-4-E4B-it-Q8_0.gguf \
+  -a gemma-4-E4B-it -ngl 99 -c 8192 --flash-attn on --jinja \
+  --cache-type-k q8_0 --cache-type-v q8_0 --port 8080 --host 0.0.0.0
+```
+
 Manual:
 
 ```bash
