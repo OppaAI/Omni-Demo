@@ -114,11 +114,35 @@ appear via SenseVoice in the right-hand bubble; Aiko answers in the left one.
 
 `memory.py` adds local layered memory (SQLite `memory.db`, gitignored):
 working (last 7 chunks), episodic, semantic (facts/preferences), entity
-graph, procedural (skills), prospective (reminders). Recall follows the
-Aiko-chan shape, kept light: vector + FTS5/BM25 keyword + entity-graph
-spreading passes fused with reciprocal-rank fusion (plus emotion/salience
-and recency), then a temporal rerank that pulls strong hits newest-first;
-top 5 injected before the brain replies, each turn saved after the reply.
+graph (with aliases and Voyage embeddings), procedural (skills),
+prospective (reminders). Recall follows the Aiko-chan shape, kept light:
+vector + FTS5/BM25 keyword + entity-graph spreading passes fused with
+reciprocal-rank fusion (plus emotion/salience and recency), then a
+temporal rerank that pulls strong hits newest-first; top 5 injected before
+the brain replies, each turn saved after the reply.
+
+Memory lifecycle (single-user, local):
+
+- **Forgetting** — Ebbinghaus-style decay like Aiko-chan:
+  `score = (1 + log1p(access_count)) * 0.5 ** (days_since_access / H_eff)`,
+  with `H_eff` stretched by salience and distinct recall days. Rows past
+  a 35-day grace period below the threshold are soft-archived
+  (`status='archived'`, kept on disk and excluded from recall/FTS);
+  recall refreshes `access_count`/`last_access`/`access_days`. Identity/
+  safety facts are protected. Tune with `FORGET_HALF_LIFE_DAYS=21`,
+  `FORGET_GRACE_PERIOD_DAYS=35`, `FORGET_CLEANUP_THRESHOLD=0.02`.
+- **Superseding** — extraction sees existing facts and marks a
+  corrected/contradicted fact `status='superseded'` via
+  `superseded_by`; the old row stays for lineage but leaves recall.
+  Restating an archived fact reactivates it.
+- **Aliases** — entities merge by name or alias (e.g. `Louis` / `ルイ`),
+  keeping one canonical row, link graph and embedding.
+- **Reminders** — open prospective items due within 24h (or overdue) are
+  surfaced in the prompt context even when no memory matches the query.
+- **Maintenance** — the relay runs `consolidate` + stale-embedding repair
+  + `forget()` at startup and every `MEMORY_MAINTENANCE_INTERVAL_H`
+  (default 12h); manual CLI: `python3 memory.py --maintenance`, or
+  `--forget --dry-run`, `--reembed`, `--consolidate`.
 
 **Dependencies:** Python's stdlib SQLite with FTS5, plus the local
 Voyage 4 Nano embedding server (`EMBED_URL=http://127.0.0.1:18062`,
@@ -127,8 +151,7 @@ embedder falls back to a local hashing embedding, so memory and the
 knowledge base keep working. `sqlite-vec` (in `requirements.txt`) is
 installed by `setup.sh`, which also checks FTS5 and `vec0` loading.
 Disable with `MEMORY_ENABLED=0`, move with `MEMORY_DB=path` in `.env`.
-Nightly consolidation (episodic -> semantic):
-`python3 memory.py --consolidate`. Tests: `python3 -m pytest tests/`.
+Tests: `python3 -m pytest tests/`.
 
 Background LLM extraction reuses the **same local Gemma 4 E4B server**:
 

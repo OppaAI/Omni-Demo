@@ -312,3 +312,146 @@ def test_reranker_mutation_then_raise_keeps_hits(tmp_path):
     mem.add_semantic("User likes jasmine tea", kind="preference")
     hits = mem.recall("jasmine tea")
     assert hits and "jasmine" in hits[0]["text"]
+
+
+# -- forgetting / conflict resolution / aliases / reminders / repair --
+def test_forgetting_archives_decayed_but_keeps_recent_and_protected(tmp_path):
+    mem = store(tmp_path)
+    now = time.time()
+    old_turn = mem.save_turn("User once tried fencing", "How was it?",
+                             ts=now - 200 * 86400)
+    old_fact = mem.add_semantic("User once tried fencing", kind="fact")
+    protected = mem.add_semantic("My birthday is January 1", kind="fact")
+    recent = mem.save_turn("User likes tea today", "Nice.", ts=now)
+    mem.db.execute("UPDATE semantic SET ts=?, last_access=NULL WHERE text=?",
+                   (now - 200 * 86400, "User once tried fencing"))
+    mem.db.execute("UPDATE semantic SET ts=?, last_access=NULL WHERE text=?",
+                   (now - 200 * 86400, "My birthday is January 1"))
+    mem.db.commit()
+    dry = mem.forget(now=now, dry_run=True)
+    assert dry["archived"] == 0 and len(dry["candidates"]) == 2
+    way_old = mem.save_turn("User old archived note", "ok",
+                            ts=now - 10 * 86400)
+    mem.db.execute("UPDATE episodic SET ts=? WHERE id=?",
+                   (now - 200 * 86400, way_old))
+    mem.db.commit()
+    result = mem.forget(now=now)
+    assert result["archived"] >= 3
+    rows = dict((r[0], r[1]) for r in mem.db.execute(
+        "SELECT id,status FROM episodic"))
+    assert rows[old_turn] == "archived"
+    assert rows[way_old] == "archived"
+    assert rows[recent] == "active"
+    sem = dict((r[0], r[1]) for r in mem.db.execute(
+        "SELECT text,status FROM semantic"))
+    assert sem["User once tried fencing"] == "archived"
+    assert sem["My birthday is January 1"] == "active"
+    # archived rows no longer enter recall
+    assert "fencing" not in mem.context_for("fencing")
+    # restating an archived fact reactivates it
+    assert mem.add_semantic("User once tried fencing", kind="fact") is True
+    assert any(h["layer"] == "semantic" and "fencing" in h["text"]
+               for h in mem.recall("fencing"))
+
+
+def test_recall_refreshes_retention_and_spaced_days(tmp_path):
+    mem = store(tmp_path)
+    now = time.time()
+    old_id = mem.save_turn("User talked about sailing", "Love it.",
+                           ts=now - 200 * 86400)
+    mem.recall("sailing", now=now)
+    row = mem.db.execute(
+        "SELECT access_count,access_days,last_access FROM episodic WHERE id=?",
+        (old_id,)).fetchone()
+    assert row[0] == 1 and row[1] == 1 and row[2] == now
+    result = mem.forget(now=now)
+    assert result["archived"] == 0
+    assert mem.db.execute(
+        "SELECT status FROM episodic WHERE id=?", (old_id,)).fetchone()[0] \
+        == "active"
+
+
+def test_extraction_supersedes_conflicting_fact(tmp_path):
+    mem = store(tmp_path)
+    mem.add_semantic("User lives in Vancouver", kind="fact")
+    payload = {
+        "semantic": [{
+            "kind": "fact", "text": "User lives in Tokyo",
+            "supersedes": "User lives in Vancouver"}],
+        "entities": [], "links": [], "procedural": [],
+        "prospective": [], "emotion": 0.0, "salience": 0.0,
+    }
+    ext = MemoryExtractor(mem, "http://127.0.0.1:18061", "fake-model",
+                          transport=_fake_transport(_json.dumps(payload)),
+                          log=lambda *_: None)
+    counts = ext.extract_turn(None, "Actually I moved to Tokyo", "Oh!")
+    assert counts["semantic"] == 1
+    rows = {r[0]: (r[1], r[2]) for r in mem.db.execute(
+        "SELECT text,status,superseded_by FROM semantic")}
+    assert rows["User lives in Vancouver"][0] == "superseded"
+    assert rows["User lives in Vancouver"][1] is not None
+    assert rows["User lives in Tokyo"][0] == "active"
+    hits = mem.recall("where does user live")
+    assert not any("Vancouver" in h["text"] for h in hits)
+
+
+def test_entity_alias_and_embedding(tmp_path):
+    mem = store(tmp_path)
+    mem.upsert_entity("Louis", kind="cat", notes="black cat",
+                      aliases=["ルイ"])
+    mem.upsert_entity("ルイ", kind="thing", notes="")
+    rows = mem.db.execute(
+        "SELECT name,kind,notes,aliases,embedding FROM entity").fetchall()
+    assert len(rows) == 1
+    name, kind, notes, aliases, embedding = rows[0]
+    assert name == "Louis" and kind == "cat" and notes == "black cat"
+    assert "ルイ" in aliases and embedding
+    mem.link_entities("ルイ", "park", "lives near")
+    link = mem.db.execute(
+        "SELECT src,dst FROM entity_link").fetchone()
+    louis_id = mem.db.execute(
+        "SELECT id FROM entity WHERE name='Louis'").fetchone()[0]
+    assert link[0] == louis_id
+    hits = mem.recall("ルイ")
+    assert any(h["layer"] == "entity" and "Louis" in h["text"]
+               and "graph" in h["passes"] for h in hits)
+
+
+def test_due_reminders_surface_in_context(tmp_path):
+    mem = store(tmp_path)
+    now = time.time()
+    mem.add_prospective("dentist appointment", due=now + 3600)
+    mem.add_prospective("far future trip", due=now + 72 * 3600)
+    ctx = mem.context_for("quantum chromodynamics lattice")
+    assert "dentist appointment" in ctx
+    assert "far future trip" not in ctx
+    due = mem.due_prospective(now=now)
+    assert [r["text"] for r in due] == ["dentist appointment"]
+    assert due[0]["overdue"] is False
+
+
+def test_reembed_stale_and_maintenance(tmp_path):
+    path = tmp_path / "memory.db"
+    mem = MemoryStore(path)
+    mem.add_semantic("User likes jasmine tea", kind="preference")
+    old_model = mem.db.execute(
+        "SELECT embed_model FROM semantic").fetchone()[0]
+    mem.close()
+
+    class FakeEmbedder:
+        model = "new-model"
+
+        def embed_with_model(self, text):
+            return [1.0, 0.0], self.model
+
+        def embed_many_with_model(self, texts):
+            return [([1.0, 0.0], self.model) for _ in texts]
+
+    mem = MemoryStore(path, embedder=FakeEmbedder())
+    assert old_model != "new-model"
+    assert mem.reembed_stale() == 1
+    row = mem.db.execute(
+        "SELECT embed_model,embedding FROM semantic").fetchone()
+    assert row[0] == "new-model" and row[1] == "[1.0, 0.0]"
+    stats = mem.maintenance()
+    assert set(stats) == {"consolidated", "reembedded", "archived"}

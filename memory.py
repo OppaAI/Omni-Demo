@@ -40,6 +40,25 @@ WORKING_CHUNKS = 7          # Miller 7 +/- 2
 RECALL_TOP = 5
 RRF_K = 60                  # reciprocal-rank fusion constant
 _GRAPH_WEIGHT = 1.2         # entity-graph pass weight in the fusion
+
+# Forgetting curve (Ebbinghaus-style), adapted from Aiko-chan for one user.
+# score = (1 + log1p(access_count)) * 0.5 ** (days_since_access / H_eff)
+# H_eff stretches with salience and distinct recall days. Rows below the
+# threshold after the grace period are soft-archived (status='archived'),
+# kept on disk, and excluded from recall - never hard-deleted.
+FORGET_HALF_LIFE_DAYS = float(os.getenv("FORGET_HALF_LIFE_DAYS", "21.0"))
+FORGET_CLEANUP_THRESHOLD = float(
+    os.getenv("FORGET_CLEANUP_THRESHOLD", "0.02"))
+FORGET_GRACE_PERIOD_DAYS = float(
+    os.getenv("FORGET_GRACE_PERIOD_DAYS", "35.0"))
+FORGET_SALIENCE_GAMMA = float(os.getenv("FORGET_SALIENCE_GAMMA", "0.5"))
+FORGET_SPACING_GAMMA = float(os.getenv("FORGET_SPACING_GAMMA", "0.35"))
+FORGET_ACCESS_CAP = 255
+
+_PROTECTED_FACT = re.compile(
+    r"\b(my name|i am|i'm|birthday|allerg|medical|safety|emergency|"
+    r"from now on|always|never|remember)\b|"
+    r"名前|誕生日|アレルギー|忘れないで", re.IGNORECASE)
 _STOPWORDS = frozenset(
     "a an and are as at be by do does for from how i in is it me my "
     "of on or that the to was what when where who why with you your "
@@ -86,6 +105,53 @@ def _mentions_name(text: str, name: str) -> bool:
                      text) is not None
 
 
+def _alias_list(raw) -> list[str]:
+    """Normalize stored JSON / model-provided aliases to a string list."""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (ValueError, TypeError):
+            raw = [raw] if raw.strip() else []
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out = []
+    for item in raw:
+        if isinstance(item, str) and item.strip():
+            out.append(item.strip()[:80])
+    return out
+
+
+def _merge_aliases(existing, incoming, canonical: str) -> list[str]:
+    seen = {canonical.casefold()}
+    out: list[str] = []
+    for name in list(_alias_list(existing)) + list(incoming):
+        if not isinstance(name, str) or not name.strip():
+            continue
+        folded = name.strip().casefold()
+        if folded in seen:
+            continue
+        seen.add(folded)
+        out.append(name.strip()[:80])
+    return out
+
+
+def decay_score(access_count: int, last_access: float | None,
+                created: float, salience: float = 0.0,
+                access_days: int = 0, now: float | None = None) -> float:
+    """Ebbinghaus-style retention score for one memory row."""
+    now = time.time() if now is None else now
+    base = last_access if last_access else created
+    days = max(0.0, (now - (base or now)) / 86400.0)
+    strength = 1.0 + math.log1p(min(max(int(access_count or 0), 0),
+                                    FORGET_ACCESS_CAP))
+    h_eff = max(FORGET_HALF_LIFE_DAYS, 1e-6)
+    h_eff *= 1.0 + max(0.0, FORGET_SALIENCE_GAMMA) * _clamp01(salience)
+    day_n = max(int(access_days or 0), 0)
+    if day_n > 0 and FORGET_SPACING_GAMMA > 0:
+        h_eff *= 1.0 + FORGET_SPACING_GAMMA * math.log1p(day_n)
+    return float(strength) * (0.5 ** (days / h_eff))
+
+
 # Embedder, hash_embedding and _cosine live in embeddings.py (imported above
 # and re-exported here for existing callers/tests).
 
@@ -94,14 +160,21 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS episodic (
     id INTEGER PRIMARY KEY, ts REAL, user_text TEXT, reply_text TEXT,
     emotion REAL, salience REAL, embedding TEXT, embed_model TEXT,
-    consolidated INTEGER DEFAULT 0, extracted INTEGER DEFAULT 0);
+    consolidated INTEGER DEFAULT 0, extracted INTEGER DEFAULT 0,
+    access_count INTEGER DEFAULT 0, access_days INTEGER DEFAULT 0,
+    last_access REAL, last_access_day INTEGER DEFAULT 0,
+    status TEXT DEFAULT 'active');
 CREATE TABLE IF NOT EXISTS semantic (
     id INTEGER PRIMARY KEY, ts REAL, kind TEXT, text TEXT UNIQUE,
     emotion REAL, salience REAL, embedding TEXT, embed_model TEXT,
-    source_id INTEGER);
+    source_id INTEGER, access_count INTEGER DEFAULT 0,
+    access_days INTEGER DEFAULT 0, last_access REAL,
+    last_access_day INTEGER DEFAULT 0, status TEXT DEFAULT 'active',
+    superseded_by INTEGER);
 CREATE TABLE IF NOT EXISTS entity (
     id INTEGER PRIMARY KEY, name TEXT UNIQUE, kind TEXT,
-    notes TEXT, ts REAL);
+    notes TEXT, ts REAL, aliases TEXT DEFAULT '[]',
+    embedding TEXT, embed_model TEXT);
 CREATE TABLE IF NOT EXISTS entity_link (
     src INTEGER, dst INTEGER, relation TEXT,
     PRIMARY KEY (src, dst, relation));
@@ -112,6 +185,29 @@ CREATE TABLE IF NOT EXISTS prospective (
     id INTEGER PRIMARY KEY, ts REAL, due REAL, text TEXT,
     done INTEGER DEFAULT 0, embedding TEXT, embed_model TEXT);
 """
+
+_MIGRATIONS = {
+    "episodic": {
+        "access_count": "INTEGER DEFAULT 0",
+        "access_days": "INTEGER DEFAULT 0",
+        "last_access": "REAL",
+        "last_access_day": "INTEGER DEFAULT 0",
+        "status": "TEXT DEFAULT 'active'",
+    },
+    "semantic": {
+        "access_count": "INTEGER DEFAULT 0",
+        "access_days": "INTEGER DEFAULT 0",
+        "last_access": "REAL",
+        "last_access_day": "INTEGER DEFAULT 0",
+        "status": "TEXT DEFAULT 'active'",
+        "superseded_by": "INTEGER",
+    },
+    "entity": {
+        "aliases": "TEXT DEFAULT '[]'",
+        "embedding": "TEXT",
+        "embed_model": "TEXT",
+    },
+}
 
 
 class WorkingMemory:
@@ -139,6 +235,13 @@ class MemoryStore:
         self._lock = threading.RLock()
         self.db = sqlite3.connect(self.path, check_same_thread=False)
         self.db.executescript(_SCHEMA)
+        for table, columns in _MIGRATIONS.items():
+            have = {r[1] for r in self.db.execute(
+                f"PRAGMA table_info({table})")}
+            for name, ddl in columns.items():
+                if name not in have:
+                    self.db.execute(
+                        f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(episodic)")}
         if "extracted" not in cols:  # migrate pre-extraction databases
             self.db.execute(
@@ -179,14 +282,17 @@ class MemoryStore:
 
     def _all_texts(self):
         for row_id, user, reply in self.db.execute(
-                "SELECT id,user_text,reply_text FROM episodic"):
+                "SELECT id,user_text,reply_text FROM episodic"
+                " WHERE status IS NULL OR status='active'"):
             yield "episodic", row_id, f"{user} {reply}"
         for row_id, text in self.db.execute(
-                "SELECT id,text FROM semantic"):
+                "SELECT id,text FROM semantic"
+                " WHERE status IS NULL OR status='active'"):
             yield "semantic", row_id, text
-        for row_id, name, notes in self.db.execute(
-                "SELECT id,name,notes FROM entity"):
-            yield "entity", row_id, f"{name} {notes}"
+        for row_id, name, notes, aliases in self.db.execute(
+                "SELECT id,name,notes,aliases FROM entity"):
+            alias_text = " ".join(_alias_list(aliases))
+            yield "entity", row_id, f"{name} {alias_text} {notes}".strip()
         for row_id, name, steps in self.db.execute(
                 "SELECT id,name,steps FROM procedural"):
             yield "procedural", row_id, f"{name} {steps}"
@@ -262,10 +368,10 @@ class MemoryStore:
                      source_id: int | None = None,
                      emotion: float | None = None,
                      salience: float | None = None) -> bool:
-        """Insert a fact/preference. True if new; exact (case-insensitive)
-        duplicates are ignored, so re-extraction is idempotent. A
-        conflicting newer statement is kept alongside the old one with
-        its own timestamp; recall recency favours the newer."""
+        """Insert a fact/preference. True if new or reactivated; exact
+        (case-insensitive) active duplicates are ignored, so re-extraction
+        is idempotent. A retracted/archived fact that is stated again is
+        reactivated; conflicts are handled with supersede_fact()."""
         text = " ".join((text or "").split())
         if not text:
             return False
@@ -274,8 +380,23 @@ class MemoryStore:
         vec, model = self._vec(text)  # may be a network call: no lock held
         with self._lock:
             folded = text.casefold()
-            if any(r[0].casefold() == folded for r in
-                   self.db.execute("SELECT text FROM semantic")):
+            row = None
+            for candidate in self.db.execute(
+                    "SELECT id,text,status FROM semantic"):
+                if candidate[1].casefold() == folded:
+                    row = candidate
+                    break
+            if row is not None:
+                if (row[2] or "active") == "archived":
+                    now = time.time()
+                    self._write(
+                        "UPDATE semantic SET status='active', ts=?,"
+                        " embedding=?, embed_model=?, last_access=?,"
+                        " access_count=COALESCE(access_count,0)+1"
+                        " WHERE id=?",
+                        (now, vec, model, now, int(row[0])))
+                    self._fts_upsert("semantic", int(row[0]), row[1])
+                    return True
                 return False
             cur = self._write(
                 "INSERT OR IGNORE INTO semantic (ts,kind,text,emotion,"
@@ -290,33 +411,101 @@ class MemoryStore:
             self._fts_upsert("semantic", int(cur.lastrowid), text)
             return True
 
-    def _entity_write(self, sql: str, params: tuple, name: str) -> int:
-        """Entity write + FTS refresh in one database transaction.
+    def supersede_fact(self, old, new=None) -> bool:
+        """Mark an active semantic fact superseded by a newer one.
 
-        BEGIN IMMEDIATE takes the write lock before reading the stored
-        notes back, so another store cannot commit newer notes between
-        our read and our index refresh and leave FTS describing stale
-        text. The index update runs under a savepoint: if it fails,
-        the entity write still commits and FTS disables itself."""
+        `old`/`new` may be row ids or exact fact texts. The old row stays
+        on disk with status='superseded' and superseded_by set, but is
+        excluded from recall and FTS."""
+        with self._lock:
+            old_id = None
+            if isinstance(old, int):
+                old_id = old
+            elif isinstance(old, str) and old.strip():
+                folded = old.strip().casefold()
+                for rid, text in self.db.execute(
+                        "SELECT id,text FROM semantic"):
+                    if text.casefold() == folded:
+                        old_id = int(rid)
+                        break
+            if old_id is None:
+                return False
+            new_id = None
+            if isinstance(new, int):
+                new_id = new
+            elif isinstance(new, str) and new.strip():
+                folded = new.strip().casefold()
+                for rid, text in self.db.execute(
+                        "SELECT id,text FROM semantic"):
+                    if text.casefold() == folded:
+                        new_id = int(rid)
+                        break
+            if new_id == old_id:
+                return False
+            cur = self._write(
+                "UPDATE semantic SET status='superseded', superseded_by=?"
+                " WHERE id=? AND (status IS NULL OR status='active')",
+                (new_id, old_id))
+            if cur.rowcount <= 0:
+                return False
+            self._fts_delete("semantic", old_id)
+            return True
+
+    def _entity_row_locked(self, name: str) -> dict | None:
+        """Find an entity by canonical name or any alias (casefolded)."""
+        folded = (name or "").strip().casefold()
+        if not folded:
+            return None
+        cols = ("id", "name", "kind", "notes", "ts", "aliases",
+                "embedding", "embed_model")
+        for row in self.db.execute(
+                "SELECT id,name,kind,notes,ts,aliases,embedding,embed_model"
+                " FROM entity"):
+            data = dict(zip(cols, row))
+            names = [data["name"] or ""] + _alias_list(data["aliases"])
+            if any(n.casefold() == folded for n in names):
+                return data
+        return None
+
+    def find_entity(self, name: str) -> dict | None:
+        with self._lock:
+            return self._entity_row_locked(name)
+
+    def _save_entity(self, row_id: int | None, name: str, kind: str,
+                     notes: str, aliases: list[str],
+                     vec: list[float], model: str) -> int:
+        """Write entity + embedding + FTS in one transaction."""
+        alias_json = json.dumps(aliases, ensure_ascii=False)
+        alias_text = " ".join(aliases)
         with self._lock:
             self.db.commit()  # BEGIN IMMEDIATE needs no open transaction
             try:
                 self.db.execute("BEGIN IMMEDIATE")
-                self.db.execute(sql, params)
-                row = self.db.execute(
-                    "SELECT id,notes FROM entity WHERE name=?",
-                    (name,)).fetchone()
+                if row_id is None:
+                    cur = self.db.execute(
+                        "INSERT INTO entity (name,kind,notes,ts,aliases,"
+                        "embedding,embed_model) VALUES (?,?,?,?,?,?,?)",
+                        (name, kind, notes, time.time(), alias_json,
+                         json.dumps(vec), model))
+                    row_id = int(cur.lastrowid)
+                else:
+                    self.db.execute(
+                        "UPDATE entity SET name=?,kind=?,notes=?,aliases=?,"
+                        "embedding=?,embed_model=? WHERE id=?",
+                        (name, kind, notes, alias_json, json.dumps(vec),
+                         model, row_id))
                 if getattr(self, "_fts", False):
                     try:
                         self.db.execute("SAVEPOINT fts_entity")
                         self.db.execute(
                             "DELETE FROM memories_fts"
                             " WHERE layer='entity' AND ref_id=?",
-                            (int(row[0]),))
+                            (row_id,))
                         self.db.execute(
                             "INSERT INTO memories_fts (layer,ref_id,text)"
                             " VALUES ('entity',?,?)",
-                            (int(row[0]), f"{name} {row[1]}"))
+                            (row_id,
+                             f"{name} {alias_text} {notes}".strip()))
                         self.db.execute("RELEASE fts_entity")
                     except sqlite3.Error:
                         self.db.execute("ROLLBACK TO fts_entity")
@@ -326,30 +515,54 @@ class MemoryStore:
             except sqlite3.Error:
                 self.db.rollback()
                 raise
-            return int(row[0])
+            return row_id
 
     def upsert_entity(self, name: str, kind: str = "thing",
-                      notes: str = "") -> int:
-        return self._entity_write(
-            "INSERT INTO entity (name,kind,notes,ts) VALUES (?,?,?,?)"
-            " ON CONFLICT(name) DO UPDATE SET"
-            " kind=CASE WHEN excluded.kind IN ('','thing')"
-            " THEN entity.kind ELSE excluded.kind END,"
-            " notes=CASE WHEN excluded.notes=''"
-            " THEN entity.notes ELSE excluded.notes END,"
-            " ts=excluded.ts",
-            (name, kind, notes, time.time()), name)
+                      notes: str = "", aliases=None) -> int:
+        """Insert or merge an entity, resolving aliases to one canonical
+        row (e.g. 'ルイ' -> 'Louis'). Embeddings stay current."""
+        name = (name or "").strip()[:80]
+        if not name:
+            raise ValueError("entity name is required")
+        kind = (kind or "thing").strip()[:40] or "thing"
+        notes = (notes or "").strip()[:300]
+        incoming = _alias_list(aliases)
+        with self._lock:
+            existing = self._entity_row_locked(name)
+            if existing:
+                canonical = existing["name"]
+                final_kind = (kind if kind not in ("", "thing")
+                              else (existing["kind"] or "thing"))
+                final_notes = notes or (existing["notes"] or "")
+                extra = list(incoming)
+                if name.casefold() != canonical.casefold():
+                    extra.append(name)
+                merged = _merge_aliases(existing["aliases"], extra,
+                                        canonical)
+                row_id = int(existing["id"])
+            else:
+                canonical = name
+                final_kind = kind
+                final_notes = notes
+                merged = _merge_aliases(None, incoming, canonical)
+                row_id = None
+        embed_text = " ".join(
+            [canonical] + merged + ([final_notes] if final_notes else []))
+        vec, model = self._vec(embed_text)
+        return self._save_entity(row_id, canonical, final_kind, final_notes,
+                                 merged, vec, model)
 
     def _ensure_entity(self, name: str) -> int:
         """Create endpoint only if missing; never erase stored details."""
-        return self._entity_write(
-            "INSERT OR IGNORE INTO entity (name,kind,notes,ts)"
-            " VALUES (?,?,?,?)", (name, "thing", "", time.time()), name)
+        existing = self.find_entity(name)
+        if existing:
+            return int(existing["id"])
+        return self.upsert_entity(name)
 
     def link_entities(self, src: str, dst: str, relation: str) -> bool:
+        a = self._ensure_entity(src)
+        b = self._ensure_entity(dst)
         with self._lock:
-            a = self._ensure_entity(src)
-            b = self._ensure_entity(dst)
             cur = self._write(
                 "INSERT OR IGNORE INTO entity_link VALUES (?,?,?)",
                 (a, b, relation))
@@ -412,12 +625,13 @@ class MemoryStore:
 
         for row_id, ts, user, reply, sal, emb in self.db.execute(
                 "SELECT id,ts,user_text,reply_text,salience,embedding"
-                " FROM episodic"):
+                " FROM episodic WHERE status IS NULL OR status='active'"):
             add("episodic", row_id,
                 f"User said: {user} Aiko replied: {reply}",
                 ts, sal or 0.3, emb)
         for row_id, ts, kind, text, sal, emb in self.db.execute(
-                "SELECT id,ts,kind,text,salience,embedding FROM semantic"):
+                "SELECT id,ts,kind,text,salience,embedding FROM semantic"
+                " WHERE status IS NULL OR status='active'"):
             add("semantic", row_id, f"{kind}: {text}", ts, sal or 0.4, emb)
         for row_id, ts, name, steps, emb in self.db.execute(
                 "SELECT id,ts,name,steps,embedding FROM procedural"):
@@ -427,12 +641,21 @@ class MemoryStore:
                 "SELECT id,ts,text,embedding FROM prospective"
                 " WHERE done=0"):
             add("prospective", row_id, f"reminder: {text}", ts, 0.6, emb)
-        for row_id, name, kind, notes, ts in self.db.execute(
-                "SELECT id,name,kind,notes,ts FROM entity"):
-            add("entity", row_id, f"{name} ({kind}) {notes}".strip(),
-                ts, 0.4,
-                json.dumps(hash_embedding(name + " " + notes))
-                if self.embedder.model == _HASH_MODEL else "[]")
+        for row_id, name, kind, notes, ts, aliases, emb, model in \
+                self.db.execute(
+                    "SELECT id,name,kind,notes,ts,aliases,embedding,"
+                    " embed_model FROM entity"):
+            alias_text = " ".join(_alias_list(aliases))
+            text = f"{name} ({kind}) {notes}".strip()
+            if alias_text:
+                text += f" [aliases: {alias_text}]"
+            if not emb:
+                if self.embedder.model == _HASH_MODEL or not model:
+                    emb = json.dumps(hash_embedding(
+                        f"{name} {alias_text} {notes}"))
+                else:
+                    emb = "[]"
+            add("entity", row_id, text, ts, 0.4, emb)
         return cand
 
     def _vector_pass(self, cand: dict, query: str) -> None:
@@ -493,17 +716,22 @@ class MemoryStore:
     def _graph_pass(self, cand: dict, query: str) -> None:
         """Entity-graph spreading: entities named in the query activate
         their linked neighbours (decay per hop), and memories that
-        mention an activated entity inherit its activation."""
-        entities = {row_id: name for row_id, name in self.db.execute(
-            "SELECT id,name FROM entity")}
-        if not entities:
+        mention an activated entity inherit its activation. Aliases
+        (e.g. Japanese names) activate the same entity."""
+        names: dict[int, list[str]] = {}
+        for row_id, name, aliases in self.db.execute(
+                "SELECT id,name,aliases FROM entity"):
+            variants = [n.casefold() for n in
+                        [name or ""] + _alias_list(aliases) if n]
+            if variants:
+                names[int(row_id)] = variants
+        if not names:
             return
         qlow = (query or "").casefold()
         activation: dict[int, float] = {}
-        for row_id, name in entities.items():
-            folded = (name or "").casefold()
-            if folded and _mentions_name(qlow, folded):
-                activation[int(row_id)] = 1.0
+        for row_id, variants in names.items():
+            if any(_mentions_name(qlow, folded) for folded in variants):
+                activation[row_id] = 1.0
         if not activation:
             return
         neighbours: dict[int, set] = {}
@@ -525,8 +753,6 @@ class MemoryStore:
                 break
         # Rank: entity rows by activation; other layers by the best
         # activated entity they mention.
-        names = {row_id: (name or "").casefold()
-                 for row_id, name in entities.items() if name}
         scored = []
         for item in cand.values():
             if item["layer"] == "entity":
@@ -534,8 +760,8 @@ class MemoryStore:
             else:
                 text = item["text"].casefold()
                 act = max((a for row_id, a in activation.items()
-                           if names.get(row_id)
-                           and _mentions_name(text, names[row_id])),
+                           if any(_mentions_name(text, folded)
+                                  for folded in names.get(row_id, ()))),
                           default=0.0)
             if act > 0:
                 scored.append((act, item))
@@ -566,8 +792,9 @@ class MemoryStore:
             age_days = max((now - (item["ts"] or now)) / 86400.0, 0.0)
             recency = math.exp(-age_days / 30.0)
             score = rrf + 0.002 * item["salience"] + 0.002 * recency
-            hits.append({"layer": item["layer"], "text": item["text"],
-                         "ts": item["ts"], "score": round(score, 6),
+            hits.append({"layer": item["layer"], "id": item["id"],
+                         "text": item["text"], "ts": item["ts"],
+                         "score": round(score, 6),
                          "relevance": round(item.get("relevance", 0.0), 4),
                          "passes": sorted(item["passes"])})
         hits.sort(key=lambda h: h["score"], reverse=True)
@@ -592,15 +819,74 @@ class MemoryStore:
                     hits = reranked[:top]
             except Exception:  # noqa: BLE001 - rerank must not break recall
                 pass
+        self._touch_hits(hits, now)
         return hits
+
+    def _touch_hits(self, hits: list[dict], now: float) -> None:
+        """Record recall access (strengthens retention + spaced repetition)."""
+        if not hits:
+            return
+        day = int(now // 86400)
+        with self._lock:
+            try:
+                changed = False
+                for hit in hits:
+                    table = hit.get("layer")
+                    if table not in ("episodic", "semantic"):
+                        continue
+                    row_id = hit.get("id")
+                    if row_id is None:
+                        continue
+                    row = self.db.execute(
+                        f"SELECT access_count,access_days,last_access_day"
+                        f" FROM {table} WHERE id=?", (row_id,)).fetchone()
+                    if row is None:
+                        continue
+                    ac = int(row[0] or 0) + 1
+                    days = int(row[1] or 0)
+                    if int(row[2] or 0) != day:
+                        days += 1
+                    self.db.execute(
+                        f"UPDATE {table} SET access_count=?, access_days=?,"
+                        f" last_access=?, last_access_day=? WHERE id=?",
+                        (ac, days, now, day, row_id))
+                    changed = True
+                if changed:
+                    self.db.commit()
+            except sqlite3.Error:
+                self.db.rollback()
+
+    def due_prospective(self, now: float | None = None,
+                        horizon: float = 24 * 3600) -> list[dict]:
+        """Open reminders due now or within `horizon` seconds."""
+        now = time.time() if now is None else now
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT id,due,text FROM prospective"
+                " WHERE done=0 AND due IS NOT NULL AND due<=?"
+                " ORDER BY due", (now + horizon,)).fetchall()
+        return [{"id": int(r[0]), "due": float(r[1]), "text": r[2],
+                 "overdue": float(r[1]) < now} for r in rows]
 
     def context_for(self, query: str, top: int = RECALL_TOP) -> str:
         hits = self.recall(query, top=top)
-        if not hits:
-            return ""
-        lines = "\n".join(f"- [{h['layer']}] {h['text']}" for h in hits)
-        return ("Memories that may be relevant (use naturally, do not "
-                f"recite):\n{lines}\n")
+        parts = []
+        if hits:
+            lines = "\n".join(f"- [{h['layer']}] {h['text']}"
+                              for h in hits)
+            parts.append("Memories that may be relevant (use naturally, "
+                         f"do not recite):\n{lines}")
+        reminders = self.due_prospective()
+        if reminders:
+            lines = []
+            for rem in reminders:
+                when = time.strftime("%Y-%m-%d %H:%M",
+                                     time.localtime(rem["due"]))
+                suffix = " (overdue)" if rem["overdue"] else ""
+                lines.append(f"- {when}{suffix}: {rem['text']}")
+            parts.append("Reminders due now or within 24h (mention naturally "
+                         "if relevant):\n" + "\n".join(lines))
+        return ("\n\n".join(parts) + "\n") if parts else ""
 
     # -- consolidation ----------------------------------------------
     _FACT_PATTERNS = (
@@ -665,22 +951,30 @@ class MemoryStore:
             kind = item.get("kind")
             if kind not in ("fact", "preference"):
                 kind = "fact"
-            if self.add_semantic(_str(item.get("text"), 300), kind=kind,
+            new_text = _str(item.get("text"), 300)
+            if self.add_semantic(new_text, kind=kind,
                                  source_id=source_id,
                                  emotion=item.get("emotion", emo),
                                  salience=item.get("salience", sal)):
                 counts["semantic"] += 1
+            old_text = _str(item.get("supersedes"), 300)
+            if new_text and old_text:
+                self.supersede_fact(old_text, new_text)
+        for item in _items(data.get("supersedes")):
+            old_text = _str(item.get("old"), 300)
+            new_text = _str(item.get("new"), 300)
+            if old_text and new_text:
+                self.supersede_fact(old_text, new_text)
         for item in _items(data.get("entities")):
             name = _str(item.get("name"), 80)
             if name:
-                with self._lock:
-                    is_new = self.db.execute(
-                        "SELECT 1 FROM entity WHERE name=?",
-                        (name,)).fetchone() is None
-                    self.upsert_entity(
-                        name, kind=_str(item.get("kind"), 40) or "thing",
-                        notes=_str(item.get("notes"), 300))
-                counts["entity"] += 1 if is_new else 0
+                raw_aliases = item.get("aliases")
+                aliases = _alias_list(raw_aliases)
+                existing = self.find_entity(name)
+                self.upsert_entity(
+                    name, kind=_str(item.get("kind"), 40) or "thing",
+                    notes=_str(item.get("notes"), 300), aliases=aliases)
+                counts["entity"] += 0 if existing else 1
         for item in _items(data.get("links")):
             src = _str(item.get("src"), 80)
             dst = _str(item.get("dst"), 80)
@@ -704,6 +998,142 @@ class MemoryStore:
             self._write("UPDATE episodic SET extracted=1 WHERE id=?",
                         (source_id,))
         return counts
+
+    # -- lifecycle: forget / repair / maintenance --------------------
+    def forget(self, now: float | None = None, dry_run: bool = False,
+               threshold: float | None = None) -> dict:
+        """Soft-archive forgotten episodic/semantic rows (Ebbinghaus decay).
+
+        Rows newer than the grace period are kept. Protected identity/
+        safety facts are never auto-forgotten. Archived rows stay on disk
+        with status='archived' and are excluded from recall/FTS."""
+        now = time.time() if now is None else now
+        thr = (FORGET_CLEANUP_THRESHOLD if threshold is None
+               else float(threshold))
+        candidates: list[dict] = []
+        scanned = 0
+        with self._lock:
+            queries = (
+                ("episodic",
+                 "SELECT id,ts,last_access,access_count,access_days,salience,"
+                 " user_text,reply_text FROM episodic"
+                 " WHERE status IS NULL OR status='active'"),
+                ("semantic",
+                 "SELECT id,ts,last_access,access_count,access_days,salience,"
+                 " text FROM semantic"
+                 " WHERE status IS NULL OR status='active'"),
+            )
+            for layer, sql in queries:
+                for row in self.db.execute(sql):
+                    row_id, ts, last_access, ac, days, sal = row[:6]
+                    text = (f"{row[6]} {row[7]}" if layer == "episodic"
+                            else row[6]) or ""
+                    scanned += 1
+                    created = float(ts or now)
+                    if (now - created) / 86400.0 < FORGET_GRACE_PERIOD_DAYS:
+                        continue
+                    if layer == "semantic" and _PROTECTED_FACT.search(text):
+                        continue
+                    score = decay_score(ac or 0, last_access, created,
+                                        salience=sal or 0.0,
+                                        access_days=days or 0, now=now)
+                    if score < thr:
+                        candidates.append({
+                            "layer": layer, "id": int(row_id),
+                            "score": round(score, 6),
+                            "text": text[:160],
+                        })
+            if not dry_run and candidates:
+                try:
+                    for cand in candidates:
+                        self.db.execute(
+                            f"UPDATE {cand['layer']} SET status='archived'"
+                            " WHERE id=?", (cand["id"],))
+                    self.db.commit()
+                except sqlite3.Error:
+                    self.db.rollback()
+                    raise
+                for cand in candidates:
+                    self._fts_delete(cand["layer"], cand["id"])
+        return {"archived": 0 if dry_run else len(candidates),
+                "kept": scanned - len(candidates),
+                "candidates": candidates[:50]}
+
+    def reembed_stale(self) -> int:
+        """Re-embed rows written by an older/fallback embedding model."""
+        target = self.embedder.model
+        if target == _HASH_MODEL:
+            return 0
+        rows: list[tuple[str, int, str, str | None]] = []
+        with self._lock:
+            for table, sql in (
+                ("episodic",
+                 "SELECT id,user_text,reply_text,embed_model FROM episodic"
+                 " WHERE status IS NULL OR status='active'"),
+                ("semantic",
+                 "SELECT id,text,NULL,embed_model FROM semantic"
+                 " WHERE status IS NULL OR status='active'"),
+                ("procedural",
+                 "SELECT id,name,steps,embed_model FROM procedural"),
+                ("prospective",
+                 "SELECT id,text,NULL,embed_model FROM prospective"
+                 " WHERE done=0"),
+            ):
+                for row_id, a, b, model in self.db.execute(sql):
+                    if model != target or not a:
+                        text = f"{a or ''} {b or ''}".strip()
+                        rows.append((table, int(row_id), text, model))
+            for row_id, name, notes, aliases, model in self.db.execute(
+                    "SELECT id,name,notes,aliases,embed_model FROM entity"):
+                alias_text = " ".join(_alias_list(aliases))
+                if model != target:
+                    text = f"{name} {alias_text} {notes}".strip()
+                    rows.append(("entity", int(row_id), text, model))
+        if not rows:
+            return 0
+        embedded = self.embedder.embed_many_with_model(
+            [text for _, _, text, _ in rows])
+        updated = 0
+        with self._lock:
+            try:
+                for (table, row_id, _text, _old), (vec, model) in zip(
+                        rows, embedded):
+                    if model == _HASH_MODEL:
+                        continue  # server unreachable; try next maintenance
+                    self.db.execute(
+                        f"UPDATE {table} SET embedding=?, embed_model=?"
+                        " WHERE id=?", (json.dumps(vec), model, row_id))
+                    updated += 1
+                if updated:
+                    self.db.commit()
+            except sqlite3.Error:
+                self.db.rollback()
+                raise
+        return updated
+
+    def maintenance(self, now: float | None = None) -> dict:
+        """Small single-user maintenance pass (safe to run periodically)."""
+        consolidated = self.consolidate()
+        reembedded = self.reembed_stale()
+        forgot = self.forget(now=now)
+        return {"consolidated": consolidated, "reembedded": reembedded,
+                "archived": forgot.get("archived", 0)}
+
+    def active_facts(self, limit: int = 40) -> list[str]:
+        with self._lock:
+            return [r[0] for r in self.db.execute(
+                "SELECT text FROM semantic"
+                " WHERE status IS NULL OR status='active'"
+                " ORDER BY ts DESC LIMIT ?", (int(limit),))]
+
+    def known_entities(self, limit: int = 60) -> list[dict]:
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT name,kind,aliases FROM entity"
+                " ORDER BY ts DESC LIMIT ?", (int(limit),)).fetchall()
+        return [{"name": name, "kind": kind,
+                 "aliases": _alias_list(aliases)}
+                for name, kind, aliases in rows]
 
     def close(self) -> None:
         with self._lock:
@@ -743,8 +1173,10 @@ def _parse_due(value) -> float | None:
 
 _EXTRACT_PROMPT = """You extract long-term memories from one conversation turn.
 Return ONLY a JSON object, no prose, with these keys:
-{"semantic":[{"kind":"fact"|"preference","text":"..."}],
- "entities":[{"name":"...","kind":"person|cat|place|thing","notes":"..."}],
+{"semantic":[{"kind":"fact"|"preference","text":"...",
+              "supersedes":"optional exact old fact text"}],
+ "entities":[{"name":"...","kind":"person|cat|place|thing",
+              "notes":"...","aliases":["nickname or translation"]}],
  "links":[{"src":"...","dst":"...","relation":"..."}],
  "procedural":[{"name":"...","steps":"..."}],
  "prospective":[{"text":"...","due":"YYYY-MM-DD or null"}],
@@ -754,7 +1186,11 @@ their preferences, people/things in their life, how-to knowledge they
 taught, or future reminders/intents. Facts and preferences go in
 semantic as short standalone statements (e.g. "User likes jasmine
 tea"); do not split one entity's description into many duplicate facts.
+If the user corrects or contradicts an existing fact, output only the
+new fact and put that existing fact's EXACT text in "supersedes".
 Entities are people/pets/places/things that matter, with concise notes;
+reuse an existing entity name if it is the same person/pet/place/thing,
+and put other names (Japanese name, nickname, spelling) in "aliases".
 links connect related entities. procedural is ONLY reusable how-to
 skills the user taught (e.g. "make tea") with steps as one string;
 never put one-off events or appointments there - those are prospective.
@@ -859,15 +1295,40 @@ class MemoryExtractor:
     def extract_turn(self, episodic_id: int | None, user_text: str,
                      reply_text: str) -> dict:
         today = time.strftime("%Y-%m-%d")
+        lines = [f"Today is {today}."]
+        try:
+            facts = self.store.active_facts()
+        except Exception:  # noqa: BLE001 - context is best-effort
+            facts = []
+        if facts:
+            lines.append(
+                "Existing facts (if this turn corrects one, put its exact "
+                "text in that semantic item's \"supersedes\"):")
+            lines.extend(f"- {fact[:240]}" for fact in facts)
+        try:
+            known = self.store.known_entities()
+        except Exception:  # noqa: BLE001
+            known = []
+        if known:
+            lines.append(
+                "Known entities (reuse the exact name for the same entity; "
+                "add alternate names/translations as aliases):")
+            for entity in known:
+                alias_part = ""
+                if entity.get("aliases"):
+                    alias_part = (f" (aliases: "
+                                  f"{', '.join(entity['aliases'])})")
+                lines.append(
+                    f"- {entity['name']} [{entity.get('kind') or 'thing'}]"
+                    f"{alias_part}")
+        lines.extend([f"User: {user_text}", f"Assistant: {reply_text}"])
         payload = {
             "model": self.model,
             "temperature": 0,
             "max_tokens": self.max_tokens,
             "messages": [
                 {"role": "system", "content": _EXTRACT_PROMPT},
-                {"role": "user",
-                 "content": f"Today is {today}.\nUser: {user_text}\n"
-                            f"Assistant: {reply_text}"},
+                {"role": "user", "content": "\n".join(lines)},
             ],
         }
         if self.disable_thinking:
@@ -908,13 +1369,34 @@ def default_db_path(explicit: str | None = None) -> str:
     return str(Path(__file__).resolve().parent / "memory.db")
 
 
-if __name__ == "__main__":  # nightly consolidation entry point
+if __name__ == "__main__":  # consolidation / forgetting / maintenance CLI
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", default=None)
     parser.add_argument("--consolidate", action="store_true")
+    parser.add_argument("--forget", action="store_true",
+                        help="soft-archive decayed memories past grace")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="show forget candidates without archiving")
+    parser.add_argument("--reembed", action="store_true",
+                        help="re-embed rows from an older embedding model")
+    parser.add_argument("--maintenance", action="store_true",
+                        help="consolidate + reembed + forget")
     args = parser.parse_args()
     store = MemoryStore(default_db_path(args.db))
     if args.consolidate:
         print(f"consolidated: {store.consolidate()} new semantic memories")
+    if args.reembed:
+        print(f"reembedded: {store.reembed_stale()} rows")
+    if args.forget:
+        result = store.forget(dry_run=args.dry_run)
+        verb = "would archive" if args.dry_run else "archived"
+        print(f"{verb}: {len(result['candidates']) if args.dry_run else result['archived']} "
+              f"kept: {result['kept']}")
+        if args.dry_run:
+            for cand in result["candidates"]:
+                print(f"  [{cand['layer']}] {cand['score']:.4f} "
+                      f"{cand['text']}")
+    if args.maintenance:
+        print(store.maintenance())
