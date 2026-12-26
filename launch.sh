@@ -30,12 +30,22 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-wait_health() {  # url, name (HTTP 200 only; llama-server answers 503 while loading)
+wait_health() {  # url, name, optional child pid and log path
+    local url="$1" name="$2" pid="${3:-}" log="${4:-}"
     for _ in $(seq 1 60); do
-        curl -fs -m 2 "$1" >/dev/null && return 0
+        if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+            echo "$name exited before it became ready." >&2
+            if [ -n "$log" ] && [ -f "$log" ]; then
+                echo "Last lines of $log:" >&2
+                tail -n 15 "$log" >&2
+            fi
+            exit 1
+        fi
+        curl -fs -m 2 "$url" >/dev/null 2>&1 && return 0
         sleep 2
     done
-    echo "timed out waiting for $2 ($1)" >&2; exit 1
+    echo "timed out waiting for $name ($url)${log:+; see $log}" >&2
+    exit 1
 }
 
 GEMMA_EXTERNAL="${GEMMA_EXTERNAL:-0}"
@@ -52,7 +62,7 @@ else
         --cache-type-k q8_0 --cache-type-v q8_0 \
         --port 18061 --host 127.0.0.1 > /tmp/omni-gemma.log 2>&1 &
     PIDS+=($!)
-    wait_health "http://127.0.0.1:18061/health" gemma
+    wait_health "http://127.0.0.1:18061/health" gemma "${PIDS[-1]}" /tmp/omni-gemma.log
 fi
 
 echo "starting embeddings (Voyage 4 Nano :18062)..."
@@ -61,7 +71,7 @@ echo "starting embeddings (Voyage 4 Nano :18062)..."
     --embedding --pooling mean -ngl 99 --device "$LLAMA_DEVICE" -c 4096 \
     --port 18062 --host 127.0.0.1 > /tmp/omni-embed.log 2>&1 &
 PIDS+=($!)
-wait_health "http://127.0.0.1:18062/health" embeddings
+wait_health "http://127.0.0.1:18062/health" embeddings "${PIDS[-1]}" /tmp/omni-embed.log
 
 RERANKER_DIR="$MODELS/qwen3-reranker"
 if [ -f "$RERANKER_DIR/qwen3-reranker-0.6b-q8_0.gguf" ]; then
@@ -74,7 +84,7 @@ if [ -f "$RERANKER_DIR/qwen3-reranker-0.6b-q8_0.gguf" ]; then
         -a qwen3-reranker -ngl 99 --device "$LLAMA_DEVICE" -c 4096 -np 8 --jinja \
         --port 18063 --host 127.0.0.1 > /tmp/omni-rerank.log 2>&1 &
     PIDS+=($!)
-    wait_health "http://127.0.0.1:18063/health" reranker
+    wait_health "http://127.0.0.1:18063/health" reranker "${PIDS[-1]}" /tmp/omni-rerank.log
 fi
 
 if [ "$TTS_BACKEND" = "zonos3" ]; then
@@ -100,13 +110,13 @@ else
     exit 1
 fi
 PIDS+=($!)
-wait_health "$TTS_HEALTH_URL" "$TTS_BACKEND TTS"
+wait_health "$TTS_HEALTH_URL" "$TTS_BACKEND TTS" "${PIDS[-1]}" /tmp/omni-tts.log
 
 echo "starting relay (http://localhost:$PORT)..."
 cd "$ROOT"
 ./.venv/bin/python relay.py --port "$PORT" &
 PIDS+=($!)
-wait_health "http://127.0.0.1:$PORT/" relay
+wait_health "http://127.0.0.1:$PORT/" relay "${PIDS[-1]}"
 
 echo "ready: http://localhost:$PORT  (Ctrl-C to stop)"
 wait
