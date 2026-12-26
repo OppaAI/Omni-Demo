@@ -1,18 +1,18 @@
 # Omni Demo — Aiko, local voice companion (no cloud APIs)
 
-Browser mic → relay → **Gemma 4 E4B** (llama.cpp, audio in, tools)
-→ **Irodori-TTS v5** (speech.cpp C++, Vulkan) her voice → browser.
+Browser mic → relay → **Gemma 4 12B uncensored** (llama.cpp, audio in, tools)
+→ **ZONOS3 Mini** (native GGML TTS; Irodori remains selectable) her voice → browser.
 Speech input is transcribed locally with **SenseVoice** so every turn shows
 what you said next to Aiko's reply.
 
 ```
-Browser mic --(WS /ws)--> relay.py --(HTTP input_audio)--> Gemma 4 E4B :18061 (llama-server)
+Browser mic --(WS /ws)--> relay.py --(HTTP input_audio)--> Gemma 4 12B :18061 (llama-server)
                              ├─ SenseVoice (local ASR) -> user transcript bubble + language/tool routing
                              ├─ memory.py (memory.db: SQLite FTS5/graph) + knowledge.py (knowledge.db: Obsidian Markdown)
                              ├─ embeddings.py --> Voyage 4 Nano :18062 (llama-server, 2048-dim)
                              ├─ rerank.py --> Qwen3-Reranker 0.6B Q8 :18063 (llama-server, yes/no logprob scoring)
                              ├─ tools: check_time, get_weather, search_knowledge
-                             └─(HTTP /v1/audio/speech)--> Irodori v5 :18089 (speech serve)
+                             └─ TTS_BACKEND --> ZONOS3 or Irodori :18089
                              <--(WS: heard + transcript + WAV)--- browser
 ```
 
@@ -23,8 +23,8 @@ knowledge base. Transcript streams as she thinks, audio follows per sentence.
 ## Layout
 
 - `relay.py` — serves the page on :8092, transcribes the mic with
-  SenseVoice, relays audio to Gemma, speaks the reply with Irodori using the
-  `aiko` voice profile, runs tools/memory/knowledge.
+  SenseVoice, relays audio to Gemma, speaks the reply with the selected TTS
+  backend, runs tools/memory/knowledge.
 - `SOUL.md` — her persona and delivery-tag menu (loaded from the repo;
   `USER_NAME` is substituted from `.env`).
 - `memory.py` — local layered personal memory (`memory.db`, SQLite + FTS5).
@@ -60,18 +60,44 @@ venv, `ffmpeg`, `curl`, `unzip`, `git`, `cmake`, `make`, `g++`.
 Everything needed at runtime lives inside this repo:
 
 ```
-models/gemma-4-e4b/gemma-4-E4B-it-Q4_0.gguf
-models/gemma-4-e4b/mmproj-gemma-4-E4B-it-Q8_0.gguf
+models/gemma-4-12b-uncensored/gemma-4-12B-it-uncensored-Q4_K_M.gguf
+models/gemma-4-12b-uncensored/mmproj-BF16.gguf
 models/voyage-4-nano/voyage-4-nano-Q8_0.gguf
 models/qwen3-reranker/qwen3-reranker-0.6b-q8_0.gguf
 models/irodori/Irodori-TTS-1.3B-v5-Q8_0.gguf
 models/irodori/aiko.voice.gguf
+models/zonos3/gguf/backbone-ptq.gguf
+models/zonos3/gguf/zac-keep2.gguf
+models/zonos3/gguf/spk-encoder.gguf
+models/zonos3/gguf/steer.gguf
 models/sensevoice/sense-voice-small-q8_0.gguf
 models/aiko.wav                 # reference recording (not in git)
 bin/llama/llama-server
+bin/zonos3-src/servers/ggml/build-cuda/zonos3-server
 bin/speech (+ libspeech.so)
 bin/sense-voice-main
 ```
+
+The uncensored GGUF repository does not include an image projector. Setup
+downloads `mmproj-BF16.gguf` from Unsloth's Gemma 4 12B Instruct GGUF repo;
+the projector is compatible with the uncensored text weights. Use a
+llama.cpp build from 2026-06-04 or newer for Gemma 4 Unified support.
+
+`TTS_BACKEND=zonos3` is the default. It clones Aiko from `models/aiko.wav`
+and loads the ZONOS3 steering bundle. To compare Irodori, stop the app, set
+`TTS_BACKEND=irodori` in `.env`, and run `./launch.sh` again. Set it back to
+`zonos3` to return to ZONOS3.
+
+ZONOS3 emotion and delivery directions are available from its running server:
+
+```bash
+curl -s http://127.0.0.1:18089/v2/controls
+```
+
+The relay maps Aiko's existing `[bright, cheerful]`, `[soft trembling sad]`,
+`[playful, teasing]`, `[gasp, alarmed]`, and `[calm, gentle]` tags to ZONOS3
+mood controls. You can also set `ZONOS3_CONTROLS` to comma-separated
+direction and dose pairs, for example `emotions.happy=1.0`.
 
 The voice profile is built from a reference recording at `models/aiko.wav`
 (<=120 s; a trimmed copy is used if longer). To use a different recording:
@@ -96,9 +122,9 @@ docker run -d --name omni-gemma --gpus "device=1" \
   --env CUDA_VISIBLE_DEVICES=0 -p 127.0.0.1:18061:8080 \
   -v "$PWD/models:/models:ro" --restart unless-stopped \
   ghcr.io/ggml-org/llama.cpp:server-cuda \
-  -m /models/gemma-4-e4b/gemma-4-E4B-it-Q4_0.gguf \
-  --mmproj /models/gemma-4-e4b/mmproj-gemma-4-E4B-it-Q8_0.gguf \
-  -a gemma-4-E4B-it -ngl 99 -c 8192 --flash-attn on --jinja \
+  -m /models/gemma-4-12b-uncensored/gemma-4-12B-it-uncensored-Q4_K_M.gguf \
+  --mmproj /models/gemma-4-12b-uncensored/mmproj-BF16.gguf \
+  -a gemma-4-12B-it-uncensored -ngl 99 -c 8192 --flash-attn on --jinja \
   --cache-type-k q8_0 --cache-type-v q8_0 --port 8080 --host 0.0.0.0
 ```
 
@@ -107,8 +133,8 @@ Manual:
 ```bash
 # 1. brain
 ./bin/llama/llama-server \
-  -m models/gemma-4-e4b/gemma-4-E4B-it-Q4_0.gguf \
-  --mmproj models/gemma-4-e4b/mmproj-gemma-4-E4B-it-Q8_0.gguf \
+  -m models/gemma-4-12b-uncensored/gemma-4-12B-it-uncensored-Q4_K_M.gguf \
+  --mmproj models/gemma-4-12b-uncensored/mmproj-BF16.gguf \
   -ngl 99 -c 8192 --flash-attn on --jinja \
   --cache-type-k q8_0 --cache-type-v q8_0 --port 18061 --host 127.0.0.1
 
@@ -199,11 +225,11 @@ reranker uses `RERANK_URL=http://127.0.0.1:18063` and
 Enable memory with `MEMORY_ENABLED=1`, move it with `MEMORY_DB=path` in `.env`.
 Tests: `python3 -m pytest tests/`.
 
-Background LLM extraction reuses the **same local Gemma 4 E4B server**:
+Background LLM extraction reuses the **same local Gemma 4 12B server**:
 
 ```bash
 MEMORY_EXTRACT_URL=http://127.0.0.1:18061
-MEMORY_EXTRACT_MODEL=gemma-4-E4B-it
+MEMORY_EXTRACT_MODEL=gemma-4-12B-it-uncensored
 MEMORY_EXTRACT_MAX_TOKENS=512
 ```
 
@@ -266,15 +292,16 @@ front-desk handbook rather than a second copy of her memories.
 
 ## TTS backend note
 
-The current voice path is **Irodori-TTS v5 Q8_0 via speech.cpp**
-(C++ ggml, Vulkan/CPU — no PyTorch), full 40-step sampling for stable
-voice identity, `aiko` voice cloned from her reference recording.
+ZONOS3 runs through Zyphra's native GGML server with the `aiko.wav` reference
+and the emotion-steering bundle. Irodori v5 remains available through
+`TTS_BACKEND=irodori`; switch with `.env` and restart `launch.sh`.
 
 ## Credits / thanks
 
 - **Google DeepMind** — Gemma 4 models (weights under the Gemma Terms of Use).
 - **Aratako** — [Irodori-TTS](https://github.com/Aratako/Irodori-TTS) (MIT code; see model cards for weight terms) and the Semantic-DACVAE codec.
 - **nyosegawa** — [speech.cpp](https://github.com/nyosegawa/speech.cpp) (MIT), the C++/ggml Irodori runtime used here.
+- **Zyphra** — [ZONOS3 Mini](https://github.com/Zyphra/ZONOS3-Mini) native GGML runtime and steering controls.
 - **ggml-org** — [llama.cpp](https://github.com/ggml-org/llama.cpp) brain and embedding runtime.
 - **MongoDB / Voyage AI** — Voyage 4 Nano embedding model (Apache-2.0).
 - **lovemefan** — [SenseVoice.cpp](https://github.com/lovemefan/SenseVoice.cpp) and the GGUF conversions used for local ASR (SenseVoice model by FunAudioLLM/Alibaba).

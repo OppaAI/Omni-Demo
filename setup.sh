@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # setup.sh — install every dependency and put everything under this repo:
-#   models/  brain (Gemma 4 E4B), embeddings (Voyage 4 Nano), voice
-#            (Irodori v5 Q8), voice profile (aiko.voice.gguf), ASR
+#   models/  brain (Gemma 4 12B), embeddings (Voyage 4 Nano), voice
+#            (Irodori v5 Q8 + ZONOS3), voice profile (aiko.voice.gguf), ASR
 #            (SenseVoice) and the voice reference wav
-#   bin/     llama-server, speech (speech.cpp), sense-voice-main
+#   bin/     llama-server, ZONOS3 server, speech (speech.cpp), sense-voice-main
 # Idempotent: existing files are kept. Overridable via env vars:
 #   MODELS, BIN, REF_WAV, SPEECH_VERSION, LLAMA_RELEASE, GEMMA_DIR, EMBED_DIR.
 set -euo pipefail
@@ -11,13 +11,16 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODELS="${MODELS:-$ROOT/models}"
 BIN="${BIN:-$ROOT/bin}"
-GEMMA_DIR="${GEMMA_DIR:-$MODELS/gemma-4-e4b}"
+GEMMA_DIR="${GEMMA_DIR:-$MODELS/gemma-4-12b-uncensored}"
 EMBED_DIR="${EMBED_DIR:-$MODELS/voyage-4-nano}"
 IRODORI_DIR="$MODELS/irodori"
 SENSEVOICE_DIR="$MODELS/sensevoice"
+ZONOS_DIR="$MODELS/zonos3"
+ZONOS_SRC="$BIN/zonos3-src"
 REF_WAV="${REF_WAV:-$MODELS/aiko.wav}"
 SPEECH_VERSION="${SPEECH_VERSION:-0.20.0}"
 LLAMA_RELEASE="${LLAMA_RELEASE:-b13708}"
+ZONOS_CUDA_ARCH="${ZONOS_CUDA_ARCH:-86}"
 
 # --- system prerequisites (install via apt when missing) ----------------
 missing=()
@@ -32,6 +35,7 @@ need_cmd git git
 need_cmd cmake cmake
 need_cmd make make
 need_cmd g++ g++
+need_cmd cargo cargo
 need_cmd ffmpeg ffmpeg
 need_cmd ffprobe ffmpeg
 if ! python3 -c 'import venv' >/dev/null 2>&1; then
@@ -81,12 +85,17 @@ print(f"memory/knowledge: sqlite {sqlite3.sqlite_version} + FTS5 + "
       f"sqlite-vec {db.execute('select vec_version()').fetchone()[0]}")
 PY
 
-# --- brain models: Gemma 4 E4B ------------------------------------------
+# --- brain models: Gemma 4 12B uncensored -------------------------------
 mkdir -p "$GEMMA_DIR"
-if [ ! -f "$GEMMA_DIR/gemma-4-E4B-it-Q4_0.gguf" ] || \
-   [ ! -f "$GEMMA_DIR/mmproj-gemma-4-E4B-it-Q8_0.gguf" ]; then
-    "$HF" download ggml-org/gemma-4-E4B-it-GGUF \
-        gemma-4-E4B-it-Q4_0.gguf mmproj-gemma-4-E4B-it-Q8_0.gguf \
+if [ ! -f "$GEMMA_DIR/gemma-4-12B-it-uncensored-Q4_K_M.gguf" ]; then
+    "$HF" download TrevorJS/gemma-4-12B-it-uncensored-GGUF \
+        gemma-4-12B-it-uncensored-Q4_K_M.gguf \
+        --local-dir "$GEMMA_DIR"
+fi
+# The TrevorJS quant repo does not publish an mmproj. Use the compatible
+# Gemma 4 12B vision projector from Unsloth's original instruct GGUF repo.
+if [ ! -f "$GEMMA_DIR/mmproj-BF16.gguf" ]; then
+    "$HF" download unsloth/gemma-4-12b-it-GGUF mmproj-BF16.gguf \
         --local-dir "$GEMMA_DIR"
 fi
 
@@ -169,11 +178,41 @@ if [ ! -x "$BIN/llama/llama-server" ]; then
     fi
 fi
 
+# --- ZONOS3 native TTS runtime with voice/emotion steering ---------------
+ZONOS_BUILD="$ZONOS_SRC/servers/ggml/build-cuda"
+ZONOS_SERVER="$ZONOS_BUILD/zonos3-server"
+if [ ! -x "$ZONOS_SERVER" ]; then
+    if [ ! -d "$ZONOS_SRC/.git" ]; then
+        git clone --depth 1 https://github.com/Zyphra/ZONOS3-Mini.git \
+            "$ZONOS_SRC"
+    fi
+    git -C "$ZONOS_SRC" submodule update --init \
+        servers/ggml/ggml third_party/zyphra-textnorm
+    cmake -S "$ZONOS_SRC/servers/ggml" -B "$ZONOS_BUILD" \
+        -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON \
+        -DCMAKE_CUDA_ARCHITECTURES="$ZONOS_CUDA_ARCH"
+    cmake --build "$ZONOS_BUILD" --target zonos3-server -j 2
+fi
+mkdir -p "$ZONOS_DIR"
+for file in gguf/backbone-ptq.gguf gguf/zac-keep2.gguf \
+            gguf/spk-encoder.gguf gguf/steer.gguf; do
+    if [ ! -f "$ZONOS_DIR/$file" ]; then
+        "$HF" download Zyphra/ZONOS3-Mini "$file" \
+            --local-dir "$ZONOS_DIR"
+    fi
+done
+
 # --- .env defaults (do not overwrite an existing .env) -------------------
 if [ ! -f "$ROOT/.env" ]; then
     cat > "$ROOT/.env" <<EOF
 BRAIN=gemma
 GEMMA_URL=http://127.0.0.1:18061
+TTS_BACKEND=zonos3
+ZONOS3_URL=http://127.0.0.1:18089
+ZONOS3_REFERENCE_WAV=$REF_WAV
+ZONOS3_LANGUAGE=en_us
+ZONOS3_CONTROLS=
+ZONOS3_CUDA_VISIBLE_DEVICES=1
 IRODORI_URL=http://127.0.0.1:18089
 IRODORI_VOICE=aiko
 EMBED_URL=http://127.0.0.1:18062
@@ -186,7 +225,7 @@ KNOWLEDGE_DIR=$ROOT/knowledge
 KNOWLEDGE_DB=$ROOT/knowledge.db
 # Background memory extraction reuses the local Gemma server.
 MEMORY_EXTRACT_URL=http://127.0.0.1:18061
-MEMORY_EXTRACT_MODEL=gemma-4-E4B-it
+MEMORY_EXTRACT_MODEL=gemma-4-12B-it-uncensored
 MEMORY_EXTRACT_MAX_TOKENS=512
 EOF
     echo "wrote $ROOT/.env"

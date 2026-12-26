@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Omni relay: browser mic -> Gemma 4 E4B (llama-server :18061)
--> Irodori-TTS her-voice (speech.cpp :18089) -> browser. Three.js avatar page.
+"""Omni relay: browser mic -> Gemma 4 12B (llama-server :18061)
+-> selected local TTS backend (:18089) -> browser. Three.js avatar page.
 
 Config comes from ./.env (see README.md).
 """
@@ -153,7 +153,7 @@ def pcm24_to_wav16(pcm: bytes) -> bytes:
 
 def sanitize(text: str) -> str:
     """Strip emoji/markup that choke the TTS.
-    Irodori delivery/event tags ([...] and <tag>...</tag>) are kept on purpose.
+    Irodori delivery/event tags ([...] and <tag>...</tag>) are kept for its TTS.
     """
     text = re.sub(r"\*+", "", text)
     text = text.replace("—", ", ").replace("–", ", ").replace("`", "")
@@ -256,7 +256,7 @@ def run_tool(name: str, arguments: dict, knowledge=None) -> str:
 
 
 class GemmaBrain:
-    """Gemma 4 E4B brain: mic audio -> llama-server /v1/chat/completions.
+    """Gemma 4 12B brain: mic audio -> llama-server /v1/chat/completions.
 
     Same interface as Omni (init / iter_pieces) so page_turn is unchanged.
     Stateless per request except a small rolling history (last 3 turns);
@@ -311,14 +311,6 @@ class GemmaBrain:
         # Hard two-way rule: Japanese audio -> Japanese, anything else -> English.
         _lang_tag = "Japanese" if said.startswith("[ja]") else "English"
         lang_rule = f" Reply in {_lang_tag}."
-        # Suggested delivery tone for this turn: gives the small brain a
-        # concrete tag so it stops defaulting to "calm, gentle".
-        import random as _random
-        _suggest = _random.choice([
-            "[bright, cheerful]", "[playful, teasing]", "[shy, breathy]",
-            "[gasp, alarmed]", "[long breathy sigh]", "[calm, gentle]",
-            "[drowsy, warm]", "[soft trembling sad]", "[giggle]",
-            "[excited, bubbly]", "[teasing, wink]", "[sorry, soft]"])
         said_text = said_display(said)
         mem_ctx = ""
         if self.memory is not None and said_text:
@@ -339,14 +331,30 @@ class GemmaBrain:
                     kb_ctx = ""
         if said:
             prompt = (kb_ctx + mem_ctx + f"The person just said: {said!r} "
-                      f"(transcribed from the audio; suggested delivery "
-                      f"this turn: {_suggest}). Reply as Aiko in "
+                      "(transcribed from the audio). Reply as Aiko in "
                       "character: short, spoken-style, 2-4 sentences, "
-                      "no lists or markup." + kb_rule + lang_rule)
+                      "no lists or markup. Choose each sentence's delivery "
+                      "tag yourself from its meaning and your genuine mood; "
+                      "never rotate or choose tags randomly. Use [bright, "
+                      "cheerful] or [playful, teasing] for happy, [soft "
+                      "trembling sad] for sad, [gasp, alarmed] for fear or "
+                      "surprise, [angry] for anger, [whispered, "
+                      "conspiratorial] for a whisper, and [calm, gentle] "
+                      "when calm. Put a chosen tag at the start of each "
+                      "sentence; omit it when no added vocal emotion fits."
+                      + kb_rule + lang_rule)
         else:
             prompt = (kb_ctx + "Reply as Aiko in character: short, "
-                      "spoken-style, 2-4 sentences, no lists or markup."
-                      + kb_rule + lang_rule)
+                      "spoken-style, 2-4 sentences, no lists or markup. "
+                      "Choose each sentence's delivery tag yourself from "
+                      "its meaning and your genuine mood; never choose tags "
+                      "randomly. Use [bright, cheerful] or [playful, "
+                      "teasing] for happy, [soft trembling sad] for sad, "
+                      "[gasp, alarmed] for fear or surprise, [angry] for "
+                      "anger, [whispered, conspiratorial] for a whisper, "
+                      "and [calm, gentle] when calm. Put a chosen tag at the "
+                      "start of each sentence; omit it when no added vocal "
+                      "emotion fits." + kb_rule + lang_rule)
         content = [
             {"type": "input_audio",
              "input_audio": {"data": audio_b64, "format": "wav"}},
@@ -358,7 +366,7 @@ class GemmaBrain:
         final_text = ""
         for _round in range(4):  # 3 tool rounds + final reply round
             body = json.dumps({
-                "model": "gemma-4-E4B-it",
+                "model": "gemma-4-12B-it-uncensored",
                 "messages": messages,
                 "temperature": 0.3,
                 "max_tokens": 400,
@@ -506,6 +514,78 @@ class IrodoriTTS:
         }).encode()
         req = urllib.request.Request(
             f"{self.base_url}/v1/audio/speech", data=payload,
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            return resp.read()
+
+
+class Zonos3TTS:
+    """ZONOS3 native API with reference-voice cloning and steering."""
+
+    def __init__(self, base_url: str, reference_wav: str,
+                 language: str, controls: str):
+        self.base_url = base_url.rstrip("/")
+        self.reference_wav = reference_wav
+        self.language = language or "en_us"
+        self.controls = {}
+        for item in (controls or "").split(","):
+            if not item.strip():
+                continue
+            name, sep, dose = item.partition("=")
+            if not sep:
+                raise ValueError("ZONOS3_CONTROLS entries use name=dose")
+            self.controls[name.strip()] = float(dose.strip())
+
+    def speak(self, text: str) -> bytes:
+        """Text -> WAV bytes via the native ZONOS3 HTTP API."""
+        spoken = sanitize(text)
+        spoken = re.sub(r"^\s*:\s*", "", spoken)
+        delivery = ""
+        tag = re.match(r"^\[([^\]]+)\]\s*", spoken)
+        if tag:
+            delivery = tag.group(1).lower()
+            spoken = spoken[tag.end():]
+        # These are the corresponding directions in Zyphra's shipped
+        # studio steering bundle. Remove Irodori tags so they aren't spoken.
+        mood_controls = {}
+        if "sad" in delivery or "trembling" in delivery:
+            mood_controls = {"emotions.sad": 2.0, "mood.arousal": -1.0}
+        elif "alarm" in delivery or "scared" in delivery:
+            mood_controls = {"emotions.scared": 2.0,
+                             "emotions.surprised": 1.5,
+                             "mood.arousal": 2.0}
+        elif "angry" in delivery:
+            mood_controls = {"emotions.angry": 2.0, "mood.arousal": 2.0}
+        elif "whisper" in delivery or "conspiratorial" in delivery:
+            mood_controls = {"delivery.whisper": 2.0}
+        elif ("cheerful" in delivery or "playful" in delivery
+              or "giggle" in delivery or "chuckle" in delivery
+              or "amused" in delivery):
+            mood_controls = {"emotions.happy": 2.0, "mood.arousal": 1.5}
+        elif "calm" in delivery or "gentle" in delivery or "drowsy" in delivery:
+            mood_controls = {"mood.arousal": -1.5}
+        spoken = re.sub(r"\[[^\]]*\]", "", spoken)
+        spoken = re.sub(
+            r"</?(?:soft|whisper|slow|fast|forceful|emphasis|stress)>",
+            "", spoken, flags=re.IGNORECASE)
+        with open(self.reference_wav, "rb") as ref:
+            reference = base64.b64encode(ref.read()).decode("ascii")
+        payload = {
+            "text": spoken.strip() or "Hello.",
+            "language": self.language,
+            "format": "wav",
+            "stream": False,
+            "speaker_audio_base64": reference,
+            "speaker_mode": "embedding",
+        }
+        controls = {**self.controls, **mood_controls}
+        if controls:
+            payload["controls"] = controls
+        language = ("ja" if re.search(r"[\u3040-\u30ff]", spoken)
+                    else self.language)
+        payload["language"] = language
+        req = urllib.request.Request(
+            f"{self.base_url}/v2/generate", data=json.dumps(payload).encode(),
             headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=300) as resp:
             return resp.read()
@@ -741,8 +821,19 @@ def start_memory_maintenance(memory, config: dict, extractor=None,
 
 
 async def main(host: str, port: int, config: dict) -> None:
-    tts = IrodoriTTS(config.get("IRODORI_URL", "http://127.0.0.1:18089"),
-                     config.get("IRODORI_VOICE", "aiko"))
+    tts_backend = config.get("TTS_BACKEND", "zonos3").lower()
+    if tts_backend == "zonos3":
+        tts = Zonos3TTS(
+            config.get("ZONOS3_URL", "http://127.0.0.1:18089"),
+            config.get("ZONOS3_REFERENCE_WAV", "models/aiko.wav"),
+            config.get("ZONOS3_LANGUAGE", "en_us"),
+            config.get("ZONOS3_CONTROLS", ""),
+        )
+    elif tts_backend == "irodori":
+        tts = IrodoriTTS(config.get("IRODORI_URL", "http://127.0.0.1:18089"),
+                         config.get("IRODORI_VOICE", "aiko"))
+    else:
+        raise ValueError(f"unknown TTS_BACKEND: {tts_backend}")
     memory = None
     extractor = None
     rerank_hook = None

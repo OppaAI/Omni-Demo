@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# launch.sh — start brain (Gemma :18061) + embeddings (Voyage :18062)
-# + her voice (Irodori :18089) + relay (:8092).
+# launch.sh — start brain (Gemma 4 12B :18061) + embeddings (Voyage :18062)
+# + her voice (ZONOS3 or Irodori :18089) + relay (:8092).
 # Everything lives under this repo's models/ and bin/ (see setup.sh).
 # Ctrl-C stops everything it started.
 set -euo pipefail
@@ -13,9 +13,13 @@ BIN="${BIN:-$ROOT/bin}"
 LLAMA_SERVER="${LLAMA_SERVER:-$BIN/llama/llama-server}"
 LLAMA_DEVICE="${LLAMA_DEVICE:-CUDA1}"
 SPEECH_DEVICE="${SPEECH_DEVICE:-Vulkan1}"
-GEMMA_DIR="${GEMMA_DIR:-$MODELS/gemma-4-e4b}"
+GEMMA_DIR="${GEMMA_DIR:-$MODELS/gemma-4-12b-uncensored}"
 EMBED_DIR="$MODELS/voyage-4-nano"
 IRODORI_DIR="$MODELS/irodori"
+ZONOS_DIR="$MODELS/zonos3/gguf"
+ZONOS_SERVER="${ZONOS_SERVER:-$BIN/zonos3-src/servers/ggml/build-cuda/zonos3-server}"
+ZONOS_CUDA_VISIBLE_DEVICES="${ZONOS3_CUDA_VISIBLE_DEVICES:-1}"
+TTS_BACKEND="${TTS_BACKEND:-zonos3}"
 PORT="${PORT:-8092}"
 
 PIDS=()
@@ -39,10 +43,10 @@ if [ "$GEMMA_EXTERNAL" = "1" ]; then
     echo "using external Gemma brain ($GEMMA_URL)..."
     wait_health "$GEMMA_HEALTH_URL" gemma
 else
-    echo "starting Gemma 4 E4B brain (:18061)..."
+    echo "starting Gemma 4 12B uncensored brain (:18061)..."
     "$LLAMA_SERVER" \
-        -m "$GEMMA_DIR/gemma-4-E4B-it-Q4_0.gguf" \
-        --mmproj "$GEMMA_DIR/mmproj-gemma-4-E4B-it-Q8_0.gguf" \
+        -m "$GEMMA_DIR/gemma-4-12B-it-uncensored-Q4_K_M.gguf" \
+        --mmproj "$GEMMA_DIR/mmproj-BF16.gguf" \
         -ngl 99 -c 8192 --flash-attn on --jinja \
         --cache-type-k q8_0 --cache-type-v q8_0 \
         --port 18061 --host 127.0.0.1 > /tmp/omni-gemma.log 2>&1 &
@@ -72,15 +76,28 @@ if [ -f "$RERANKER_DIR/qwen3-reranker-0.6b-q8_0.gguf" ]; then
     wait_health "http://127.0.0.1:18063/health" reranker
 fi
 
-echo "starting her voice (Irodori v5 :18089)..."
-LD_LIBRARY_PATH="$BIN${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-    "$BIN/speech" serve \
-    "$IRODORI_DIR/Irodori-TTS-1.3B-v5-Q8_0.gguf" \
-    --add-voice aiko="$IRODORI_DIR/aiko.voice.gguf" \
-    --device "$SPEECH_DEVICE" \
-    --port 18089 --host 127.0.0.1 > /tmp/omni-tts.log 2>&1 &
+if [ "$TTS_BACKEND" = "zonos3" ]; then
+    echo "starting ZONOS3 TTS with steering (:18089)..."
+    CUDA_VISIBLE_DEVICES="$ZONOS_CUDA_VISIBLE_DEVICES" \
+        "$ZONOS_SERVER" "$ZONOS_DIR/backbone-ptq.gguf" \
+        --gpu --steer "$ZONOS_DIR/steer.gguf" \
+        --port 18089 --host 127.0.0.1 > /tmp/omni-tts.log 2>&1 &
+    TTS_HEALTH_URL="http://127.0.0.1:18089/v2/health"
+elif [ "$TTS_BACKEND" = "irodori" ]; then
+    echo "starting her voice (Irodori v5 :18089)..."
+    LD_LIBRARY_PATH="$BIN${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        "$BIN/speech" serve \
+        "$IRODORI_DIR/Irodori-TTS-1.3B-v5-Q8_0.gguf" \
+        --add-voice aiko="$IRODORI_DIR/aiko.voice.gguf" \
+        --device "$SPEECH_DEVICE" \
+        --port 18089 --host 127.0.0.1 > /tmp/omni-tts.log 2>&1 &
+    TTS_HEALTH_URL="http://127.0.0.1:18089/health"
+else
+    echo "unsupported TTS_BACKEND=$TTS_BACKEND (use zonos3 or irodori)" >&2
+    exit 1
+fi
 PIDS+=($!)
-wait_health "http://127.0.0.1:18089/health" irodori
+wait_health "$TTS_HEALTH_URL" "$TTS_BACKEND TTS"
 
 echo "starting relay (http://localhost:$PORT)..."
 cd "$ROOT"
