@@ -8,17 +8,25 @@ import urllib.request
 def explicit_web_query(text: str) -> str:
     """Return a query only for a clear request to search the web."""
     text = re.sub(r'^\[[a-z]{2}\]\s*', '', text or '', flags=re.I).strip()
+    text = re.sub(r'^(?:(?:well|so|first|hey)[,\s]+)+', '', text, flags=re.I)
     patterns = [
         r'^(?:please\s+)?(?:can you\s+|could you\s+)?(?:search|look|find)\s+(?:the\s+)?(?:web|internet|online)\s+(?:for|about)\s+(.+)$',
         r'^(?:please\s+)?(?:can you\s+|could you\s+)?(?:check|look)\s+(?:the\s+)?(?:web|internet|online)(?:\s+for)?\s+(.+)$',
         r'^(?:please\s+)?(?:can you\s+|could you\s+)?(?:search|look)\s+up\s+(.+)$',
+        r'^(?:please\s+)?(?:can you\s+|could you\s+)?find\s+out\s+(.+)$',
         r'^(?:please\s+)?(?:can you\s+|could you\s+)?google\s+(.+)$',
+        r'^(?:what(?:\'s|\s+is)\s+)?(?:the\s+)?(?:latest|newest|most recent|current)\s+(.+)$',
+        r'^what(?:\'s|\s+is)\s+the\s+(?:latest|newest|most recent|current)\s+(.+)$',
         r'^(?:ネット|ウェブ|インターネット)で(.+?)(?:を)?検索(?:して|してください)?[。？?]*$',
     ]
     for pattern in patterns:
         match = re.search(pattern, text, flags=re.I)
         if match:
-            return match.group(1).strip(' .?!。？！')[:300]
+            query = match.group(1).strip(' .?!。？！')
+            # ASR sometimes renders “and find out” as “and final”.
+            query = re.sub(r'^(?:and\s+)?(?:find\s+out|final(?:ly)?|tell\s+me)\s+',
+                           '', query, flags=re.I)
+            return query[:300]
     return ''
 
 
