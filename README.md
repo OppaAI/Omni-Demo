@@ -41,7 +41,8 @@ knowledge base. Transcript streams as she thinks, audio follows per sentence.
 - `mic-worklet.js` — 24 kHz 16-bit mono PCM chunks.
 - `setup.sh` — installs system/Python dependencies, downloads all weights
   into `models/`, puts binaries in `bin/`, builds the `aiko` voice profile,
-  writes `.env`.
+  keeps the ZONOS3 source/build checkout in the parent directory, and writes
+  `.env`.
 - `launch.sh` — starts brain + embeddings + TTS + relay, Ctrl-C stops all.
 - `run.sh` — relay only (assumes brain/embeddings/TTS already running).
 - `models/`, `bin/`, `.venv/`, `.env`, `memory.db`, `knowledge.db` — local
@@ -57,7 +58,8 @@ venv, `ffmpeg`, `curl`, `unzip`, `git`, `cmake`, `make`, `g++`.
 ./launch.sh       # brain + embeddings + TTS + relay
 ```
 
-Everything needed at runtime lives inside this repo:
+Models and app binaries live inside this repo. The ZONOS3 source checkout and
+server build live beside it at `../zonos3-src`:
 
 ```
 models/gemma-4-12b-uncensored/gemma-4-12B-it-uncensored-Q4_K_M.gguf
@@ -73,7 +75,7 @@ models/zonos3/gguf/steer.gguf
 models/sensevoice/sense-voice-small-q8_0.gguf
 models/aiko.wav                 # reference recording (not in git)
 bin/llama/llama-server
-bin/zonos3-src/servers/ggml/build-cuda/zonos3-server
+../zonos3-src/servers/ggml/build-cuda/zonos3-server
 bin/speech (+ libspeech.so)
 bin/sense-voice-main
 ```

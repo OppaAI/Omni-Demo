@@ -3,9 +3,11 @@
 #   models/  brain (Gemma 4 12B), embeddings (Voyage 4 Nano), voice
 #            (Irodori v5 Q8 + ZONOS3), voice profile (aiko.voice.gguf), ASR
 #            (SenseVoice) and the voice reference wav
-#   bin/     llama-server, ZONOS3 server, speech (speech.cpp), sense-voice-main
+#   bin/     llama-server, speech (speech.cpp), sense-voice-main
+#   ../zonos3-src/ ZONOS3 source/build checkout (kept outside this repo)
 # Idempotent: existing files are kept. Overridable via env vars:
-#   MODELS, BIN, REF_WAV, SPEECH_VERSION, LLAMA_RELEASE, GEMMA_DIR, EMBED_DIR.
+#   MODELS, BIN, ZONOS_SRC, REF_WAV, SPEECH_VERSION, LLAMA_RELEASE,
+#   GEMMA_DIR, EMBED_DIR.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -16,7 +18,7 @@ EMBED_DIR="${EMBED_DIR:-$MODELS/voyage-4-nano}"
 IRODORI_DIR="$MODELS/irodori"
 SENSEVOICE_DIR="$MODELS/sensevoice"
 ZONOS_DIR="$MODELS/zonos3"
-ZONOS_SRC="$BIN/zonos3-src"
+ZONOS_SRC="${ZONOS_SRC:-$(dirname "$ROOT")/zonos3-src}"
 REF_WAV="${REF_WAV:-$MODELS/aiko.wav}"
 SPEECH_VERSION="${SPEECH_VERSION:-0.20.0}"
 LLAMA_RELEASE="${LLAMA_RELEASE:-b13708}"
