@@ -79,6 +79,8 @@ fi
 
 if [ "$TTS_BACKEND" = "zonos3" ]; then
     echo "starting ZONOS3 TTS with steering (:18089)..."
+    ZONOS_GGML_DIR="$(dirname "$ZONOS_SERVER")/ggml/src"
+    LD_LIBRARY_PATH="$ZONOS_GGML_DIR:$ZONOS_GGML_DIR/ggml-cuda${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
     CUDA_VISIBLE_DEVICES="$ZONOS_CUDA_VISIBLE_DEVICES" \
         "$ZONOS_SERVER" "$ZONOS_DIR/backbone-ptq.gguf" \
         --gpu --steer "$ZONOS_DIR/steer.gguf" \
