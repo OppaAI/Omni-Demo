@@ -107,8 +107,10 @@ Reload the page after updating the app so the browser loads the new worklet.
 Use **Share snapshot** while a conversation is active to open the camera on
 request. Capture a still, review it, then choose **Send to Aiko**. The camera
 stream stops right after capture; the selected JPEG is sent to the local Gemma
-server for that turn and is not added to persistent memory. Cancel closes the
-camera without sending anything.
+server and retained in the active conversation so she can refer back to it.
+The two newest snapshots stay in session memory; older images are dropped as
+new ones arrive. Nothing is written to disk or persistent memory, and ending
+the conversation clears them. Cancel closes the camera without sending anything.
 
 Irodori supports delivery tags, but the relay sends plain English to avoid
 mispronunciations observed during testing. Japanese delivery tags are retained.

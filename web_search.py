@@ -10,6 +10,7 @@ def explicit_web_query(text: str) -> str:
     text = re.sub(r'^\[[a-z]{2}\]\s*', '', text or '', flags=re.I).strip()
     patterns = [
         r'^(?:please\s+)?(?:can you\s+|could you\s+)?(?:search|look|find)\s+(?:the\s+)?(?:web|internet|online)\s+(?:for|about)\s+(.+)$',
+        r'^(?:please\s+)?(?:can you\s+|could you\s+)?(?:check|look)\s+(?:the\s+)?(?:web|internet|online)(?:\s+for)?\s+(.+)$',
         r'^(?:please\s+)?(?:can you\s+|could you\s+)?(?:search|look)\s+up\s+(.+)$',
         r'^(?:please\s+)?(?:can you\s+|could you\s+)?google\s+(.+)$',
         r'^(?:ネット|ウェブ|インターネット)で(.+?)(?:を)?検索(?:して|してください)?[。？?]*$',

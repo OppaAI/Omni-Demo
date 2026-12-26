@@ -15,6 +15,7 @@ import os
 import pathlib
 import queue
 import re
+import secrets
 import time
 import threading
 import subprocess
@@ -695,11 +696,23 @@ class GemmaBrain:
             if not display_reply(final_text):
                 final_text = ("もう一度言ってくれる？" if _lang_tag == "Japanese"
                               else "Sorry, could you say that again?")
-        # Working memory: last 7 chunks (Miller 7 +/- 2).
-        # Do not repeatedly resend old audio; it quickly fills the 8K context.
-        history.append({"role": "user", "content": said_text or "[Audio turn]"})
-        history.append({"role": "assistant", "content":
+        # Keep recent text turns and at most two user-approved snapshots in
+        # this live session's RAM history. Snapshot bytes never reach disk.
+        if image_data:
+            history_content = [
+                {"type":"image_url", "image_url":{"url":"data:image/jpeg;base64," + image_data}},
+                {"type":"text", "text":said_text},
+            ]
+        else:
+            history_content = said_text or "[Audio turn]"
+        history.append({"role":"user", "content":history_content})
+        history.append({"role":"assistant", "content":
                         "[Email response omitted for privacy.]" if email_intent else final_text})
+        image_turns = [i for i, item in enumerate(history)
+                       if isinstance(item.get("content"), list)
+                       and any(part.get("type") == "image_url" for part in item["content"])]
+        for old_index in image_turns[:-2]:
+            history[old_index] = {"role":"user", "content":"[Earlier shared snapshot; image no longer retained.]"}
         del history[:-14]
         if save_memory and self.memory is not None and final_text and not mentions_email(said):
             self._save_q.put((said, final_text))
@@ -823,6 +836,26 @@ def transcribe(pcm24: bytes, language: str = "auto") -> str:
 # websocket session
 
 
+GREETINGS = (
+    "😊: Hey, good to see you. How are you doing?",
+    "😊: Hi, Oppa. What’s on your mind today?",
+    "😊: There you are. How has your day been?",
+    "😊: Hello! Want to tell me what you’ve been up to?",
+    "😊: Hi again. What would you like to talk about?",
+    "😊: Hey! I’m here with you. How’s everything going?",
+    "😊: Good to see you. What shall we start with?",
+    "😊: Hello, Oppa. Is there anything you’d like to share?",
+)
+_last_greeting = None
+
+
+def next_greeting() -> str:
+    global _last_greeting
+    choices = [line for line in GREETINGS if line != _last_greeting]
+    _last_greeting = secrets.choice(choices)
+    return _last_greeting
+
+
 async def page_turn(conn, config, tts, brain, history) -> None:
     """One speech turn: mic PCM -> brain text, her-voice out."""
     buf = bytearray()
@@ -851,7 +884,7 @@ async def page_turn(conn, config, tts, brain, history) -> None:
             image_data = data
             break
         if ftype == "greeting":
-            greeting = "😊: Hello! It's good to see you. How are you today?"
+            greeting = next_greeting()
             await conn.send(json.dumps({"type": "transcript", "text": greeting}))
             try:
                 wav = await asyncio.to_thread(tts.speak, greeting)
