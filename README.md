@@ -86,7 +86,15 @@ the projector is compatible with the uncensored text weights. Use a
 llama.cpp build from 2026-06-04 or newer for Gemma 4 Unified support.
 
 Set `ASR_LANGUAGE=en` in `.env` to recognize English, `ja` for Japanese,
-or `auto` to detect the spoken language. Restart the relay after changing it.
+or `auto` to detect the spoken language. Your existing `.env` takes precedence;
+restart the relay after changing it. Auto detection can misidentify short or
+noisy speech, so select the language you are speaking if that happens. The
+terminal reports the configured and detected language for each turn without
+logging the transcript. If SenseVoice fails, its error is printed there.
+
+Hold the talk button until you finish speaking. On the first use, wait for the
+microphone permission prompt and the “Listening” message before speaking.
+Reload the page after updating the app so the browser loads the new worklet.
 
 `TTS_BACKEND=zonos3` is the default. It clones Aiko from `models/aiko.wav`
 and loads the ZONOS3 steering bundle. To compare Irodori, stop the app, set

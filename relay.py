@@ -306,9 +306,7 @@ class GemmaBrain:
         # turns make Gemma answer from its audio prior without calling).
         if said is None:
             said = transcribe(pcm24)
-        # Reply in the SAME language as the spoken turn (Gemma defaults
-        # to English otherwise, whatever the question language).
-        # Hard two-way rule: Japanese audio -> Japanese, anything else -> English.
+        # Use the recognizer's language hint, not the script of a guessed word.
         _lang_tag = "Japanese" if said.startswith("[ja]") else "English"
         lang_rule = f" Reply in {_lang_tag}."
         said_text = said_display(said)
@@ -331,7 +329,8 @@ class GemmaBrain:
                     kb_ctx = ""
         if said:
             prompt = (kb_ctx + mem_ctx + f"The person just said: {said!r} "
-                      "(transcribed from the audio). Reply as Aiko in "
+                      "(an automatic transcript that may be inaccurate; listen to the audio "
+                      "and ask for clarification if unclear). Reply as Aiko in "
                       "character: short, spoken-style, 2-4 sentences, "
                       "no lists or markup. Choose each sentence's delivery "
                       "tag yourself from its meaning and your genuine mood; "
@@ -480,7 +479,7 @@ class GemmaBrain:
                 result = run_tool(c["name"], args, knowledge=self.knowledge)
                 messages.append({"role": "tool", "tool_call_id": c["id"],
                                  "content": json.dumps(result)})
-        if not final_text.strip():
+        if not display_reply(final_text):
             # Some tool-enabled responses exhaust the token limit without
             # producing visible content. Retry with a short, text-only turn.
             print("brain returned no visible reply; retrying without tools", flush=True)
@@ -502,11 +501,12 @@ class GemmaBrain:
                 retry = json.load(resp)
             final_text = (retry.get("choices", [{}])[0].get("message", {})
                           .get("content") or "").strip()
-            if not final_text:
+            if not display_reply(final_text):
                 final_text = ("もう一度言ってくれる？" if _lang_tag == "Japanese"
                               else "Sorry, could you say that again?")
         # Working memory: last 7 chunks (Miller 7 +/- 2).
-        history.append({"role": "user", "content": content})
+        # Do not repeatedly resend old audio; it quickly fills the 8K context.
+        history.append({"role": "user", "content": said_text or "[Audio turn]"})
         history.append({"role": "assistant", "content": final_text})
         del history[:-14]
         if self.memory is not None and final_text:
@@ -616,6 +616,15 @@ class Zonos3TTS:
             return resp.read()
 
 
+def display_reply(text: str) -> str:
+    """Remove voice directions while keeping the words shown in chat."""
+    text = re.sub(r"\[[^\]]{1,80}\]", "", text or "")
+    text = re.sub(r"</?(?:soft|whisper|slow|fast|forceful|emphasis|stress)>",
+                  "", text, flags=re.IGNORECASE)
+    text = re.sub(r"^[😊🤗😄🙂🎉✨💤🐾\s:]+", "", text)
+    return re.sub(r"\s{2,}", " ", text).strip()
+
+
 def said_display(said: str) -> str:
     """Transcript without SenseVoice's leading language tag ([en]/[ja]/...)."""
     return re.sub(r"^\[[a-z]{2}\]\s*", "", (said or "").strip()).strip()
@@ -636,19 +645,25 @@ def transcribe(pcm24: bytes, language: str = "auto") -> str:
         _wd = _os.path.expanduser("~/.cache/aiko-asr")
         _os.makedirs(_wd, exist_ok=True)
         try:
-            out = subprocess.run(
+            result = subprocess.run(
                     [SENSEVOICE_BIN, "-m", SENSEVOICE_MODEL, "-l", language, path],
-                    capture_output=True, timeout=120,
-                    cwd=_wd).stdout.decode("utf-8", "replace")
+                    capture_output=True, timeout=120, cwd=_wd)
+            if result.returncode:
+                detail = result.stderr.decode("utf-8", "replace").strip()[-400:]
+                raise RuntimeError(f"SenseVoice exited {result.returncode}: {detail}")
+            out = result.stdout.decode("utf-8", "replace")
         finally:
             os.unlink(path)
         texts = []
+        detected = None
         for line in out.splitlines():
             s = line.strip()
             if s and "] " in s:
                 seg = s.split("] ", 1)[1].strip()
-                # SenseVoice leaks special tokens (<|ja|><|EMO_UNKNOWN|>...)
-                # into the segments; strip them before routing/content.
+                # Preserve SenseVoice's language token before stripping metadata.
+                match = re.search(r"<\|(en|ja|zh|yue|ko)\|>", seg, re.I)
+                if match and detected is None:
+                    detected = match.group(1).lower()
                 seg = re.sub(r"<\|[^|>]*\|>", " ", seg)
                 seg = re.sub(r"\s{2,}", " ", seg).strip()
                 if seg:
@@ -659,6 +674,8 @@ def transcribe(pcm24: bytes, language: str = "auto") -> str:
         # Cheap language tag from script: kana => Japanese, CJK => Chinese.
         if language != "auto":
             lang = language
+        elif detected:
+            lang = detected
         elif any("\u3040" <= ch <= "\u30ff" for ch in text):
             lang = "ja"
         elif any("\u4e00" <= ch <= "\u9fff" for ch in text):
@@ -697,6 +714,8 @@ async def page_turn(conn, config, tts, brain, history) -> None:
             break
     print(f"turn: received {len(buf)} PCM bytes ({len(buf)/2/24000:.2f}s)", flush=True)
     if not buf:
+        await conn.send(json.dumps({"type": "transcript_done", "text":
+                                    "I didn't receive any audio. Please try again."}))
         return
     await conn.send(json.dumps({"type": "status", "status": "thinking…"}))
     # Transcribe once with SenseVoice: show the user's words in their bubble
@@ -706,7 +725,8 @@ async def page_turn(conn, config, tts, brain, history) -> None:
         language = "auto"
     said = await asyncio.to_thread(transcribe, bytes(buf), language)
     heard = said_display(said)
-    await conn.send(json.dumps({"type": "heard", "text": heard or "…"}))
+    print(f"turn: ASR language={language}, detected={said[:5] if said else 'none'}", flush=True)
+    await conn.send(json.dumps({"type": "heard", "text": heard or "(couldn't transcribe)"}))
 
     # Stream reply text from the brain; each sentence is handed to the TTS
     # after the final text is settled.
@@ -729,31 +749,36 @@ async def page_turn(conn, config, tts, brain, history) -> None:
     # numeric guard) may correct hallucinated figures mid-generation,
     # and only the final text must reach the voice.
     full = ""
-    try:
-        while True:
-            kind, item = await piece_q.get()
-            if kind == "done":
-                break
-            if kind == "error":
-                raise item
-            full += item
-            await conn.send(json.dumps({
-                "type": "transcript",
-                "text": re.sub(r"^[😊🤗😄🙂🎉✨💤🐾\s]+", "", full, flags=re.M).strip(),
-            }))
-    finally:
-        pass
-    full = re.sub(r"^[😊🤗😄🙂🎉✨💤🐾\s]+", "", full, flags=re.M).strip()
-    # Display strips delivery tags; they stay in the TTS path only.
-    full_display = re.sub(r"\[[^\]]{1,80}\]", "", full).strip()
-    full_display = re.sub(r"\s{2,}", " ", full_display)
+    while True:
+        kind, item = await piece_q.get()
+        if kind == "done":
+            break
+        if kind == "error":
+            await conn.send(json.dumps({"type": "status", "status":
+                                        "Aiko's brain could not respond. Check the relay log."}))
+            break
+        full += item
+        shown = display_reply(full)
+        if shown:
+            await conn.send(json.dumps({"type": "transcript", "text": shown}))
+    full = full.strip()
+    full_display = display_reply(full)
+    if not full_display:
+        full = full_display = "Sorry, I couldn't respond. Please try again."
+        await conn.send(json.dumps({"type": "transcript", "text": full_display}))
     # One TTS call per sentence of the FINAL text.
     for m in re.finditer(r"[^.!?\u3002！？]+[.!?\u3002！？][\"'”)]*|[^.!?\u3002！？]+$",
                          full):
         sentence = m.group(0).strip()
         if not sentence:
             continue
-        wav = await asyncio.to_thread(tts.speak, sentence)
+        try:
+            wav = await asyncio.to_thread(tts.speak, sentence)
+        except Exception as exc:  # Keep the text and the session if voice fails.
+            print(f"TTS failed: {type(exc).__name__}: {exc}", flush=True)
+            await conn.send(json.dumps({"type": "status", "status":
+                                        "Voice generation failed; the reply is shown above."}))
+            break
         await conn.send(json.dumps({
             "type": "audio",
             "text": sentence,

@@ -283,8 +283,8 @@ function streamModel(text) {
 }
 const system = (t) => bubble('sys', '', t);
 
-const state = { ws: null, ctx: null, mic: null, live: false, playing: false,
-                analyser: null };
+const state = { ws: null, ctx: null, mic: null, worklet: null, live: false,
+                starting: false, held: false, busy: false, playing: false, analyser: null };
 
 function b64(bytes) {
   let s = '';
@@ -326,14 +326,16 @@ function connect() {
   const ws = new WebSocket(`${scheme}://${location.host}/ws`);
   state.ws = ws;
   ws.onopen = () => system('Connected — hold the mic button to talk.');
-  ws.onclose = (e) => { state.live = false; system(`Disconnected (${e.code}).`); };
+  ws.onclose = (e) => { state.live = false; state.busy = false; state.held = false; talk.classList.remove('listening'); system(`Disconnected (${e.code}).`); };
   ws.onmessage = async (ev) => {
     const f = JSON.parse(ev.data);
     if (f.type === 'status') { system(f.status); return; }
     if (f.type === 'transcript') { streamModel(f.text); return; }
     if (f.type === 'transcript_done') {
-      if (streamingBubble && f.text) setBubbleText(streamingBubble, f.text);
+      if (f.text) streamModel(f.text);
+      else if (streamingBubble) setBubbleText(streamingBubble, 'Sorry, I could not answer. Please try again.');
       streamingBubble = null;
+      state.busy = false;
       return;
     }
     if (f.type === 'heard') {
@@ -379,8 +381,11 @@ async function micSetup() {
   state.ctx.createMediaStreamSource(state.mic).connect(worklet);
   worklet.connect(sink);
   sink.connect(state.ctx.destination);
-  worklet.port.onmessage = (m) => {
-    if (state.live) state.ws.send(JSON.stringify({ type: 'audio_chunk', data: b64(m.data) }));
+  state.worklet = worklet;
+  worklet.port.onmessage = ({data}) => {
+    if (state.ws?.readyState !== WebSocket.OPEN) return;
+    if (data.type === 'audio') state.ws.send(JSON.stringify({ type: 'audio_chunk', data: b64(data.data) }));
+    if (data.type === 'stopped') state.ws.send(JSON.stringify({ type: 'end_turn' }));
   };
 }
 
@@ -393,24 +398,46 @@ async function unlockAudio() {
 }
 addEventListener('pointerdown', unlockAudio, { once: true });
 addEventListener('keydown', unlockAudio, { once: true });
-talk.addEventListener('pointerdown', async () => {
-  if (state.playing) return;
+talk.addEventListener('pointerdown', async (event) => {
+  if (state.playing || state.busy || state.starting || state.live) return;
+  state.held = true;
+  state.starting = true;
+  talk.setPointerCapture(event.pointerId);
   connect();
-  try { await micSetup(); }
-  catch (e) { system("Couldn't start the microphone: " + (e.message || e)); return; }
-  await state.ctx.resume();
-  state.live = true;  talk.classList.add('listening');
-  system('Listening… release to send.');
-  currentUserBubble = bubble('you', 'You', '…');
+  try {
+    await micSetup();
+    await state.ctx.resume();
+    if (state.ws.readyState === WebSocket.CONNECTING) {
+      await new Promise((resolve, reject) => {
+        state.ws.addEventListener('open', resolve, {once: true});
+        state.ws.addEventListener('close', reject, {once: true});
+        state.ws.addEventListener('error', reject, {once: true});
+      });
+    }
+    if (!state.held) return;
+    if (state.ws.readyState !== WebSocket.OPEN) throw new Error('Not connected');
+    state.live = true;
+    state.busy = true;
+    state.worklet.port.postMessage('start');
+    talk.classList.add('listening');
+    system('Listening… release to send.');
+    currentUserBubble = bubble('you', 'You', '…');
+  } catch (e) {
+    system("Couldn't start the microphone: " + (e.message || e));
+  } finally {
+    state.starting = false;
+  }
 });
 function endTurn() {
+  state.held = false;
   if (!state.live) return;
   state.live = false;
   talk.classList.remove('listening');
-  state.ws.send(JSON.stringify({ type: 'end_turn' }));
+  state.worklet.port.postMessage('stop');
 }
 talk.addEventListener('pointerup', endTurn);
-talk.addEventListener('pointerleave', endTurn);
+talk.addEventListener('pointercancel', endTurn);
+talk.addEventListener('lostpointercapture', endTurn);
 
 
 // Auto-connect on load so her proactive greeting fires immediately.
