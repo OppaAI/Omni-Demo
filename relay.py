@@ -480,6 +480,31 @@ class GemmaBrain:
                 result = run_tool(c["name"], args, knowledge=self.knowledge)
                 messages.append({"role": "tool", "tool_call_id": c["id"],
                                  "content": json.dumps(result)})
+        if not final_text.strip():
+            # Some tool-enabled responses exhaust the token limit without
+            # producing visible content. Retry with a short, text-only turn.
+            print("brain returned no visible reply; retrying without tools", flush=True)
+            fallback = (f"The person said: {said_text}. Reply briefly in {_lang_tag}."
+                        if said_text else
+                        "Ask the person to repeat what they said, in English.")
+            retry_body = json.dumps({
+                "model": "gemma-4-12B-it-uncensored",
+                "messages": ([{"role": "system", "content": self.system}]
+                             if self.system else []) +
+                            [{"role": "user", "content": fallback}],
+                "temperature": 0.3, "max_tokens": 200, "stream": False,
+                "chat_template_kwargs": {"enable_thinking": False},
+            }).encode()
+            retry_req = urllib.request.Request(
+                f"{self.base}/v1/chat/completions", data=retry_body,
+                headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(retry_req, timeout=180) as resp:
+                retry = json.load(resp)
+            final_text = (retry.get("choices", [{}])[0].get("message", {})
+                          .get("content") or "").strip()
+            if not final_text:
+                final_text = ("もう一度言ってくれる？" if _lang_tag == "Japanese"
+                              else "Sorry, could you say that again?")
         # Working memory: last 7 chunks (Miller 7 +/- 2).
         history.append({"role": "user", "content": content})
         history.append({"role": "assistant", "content": final_text})
@@ -596,7 +621,7 @@ def said_display(said: str) -> str:
     return re.sub(r"^\[[a-z]{2}\]\s*", "", (said or "").strip()).strip()
 
 
-def transcribe(pcm24: bytes) -> str:
+def transcribe(pcm24: bytes, language: str = "auto") -> str:
     """User's speech -> '[lang] text' via the local SenseVoice binary.
     Best-effort (empty = skip).
     """
@@ -612,7 +637,7 @@ def transcribe(pcm24: bytes) -> str:
         _os.makedirs(_wd, exist_ok=True)
         try:
             out = subprocess.run(
-                    [SENSEVOICE_BIN, "-m", SENSEVOICE_MODEL, path],
+                    [SENSEVOICE_BIN, "-m", SENSEVOICE_MODEL, "-l", language, path],
                     capture_output=True, timeout=120,
                     cwd=_wd).stdout.decode("utf-8", "replace")
         finally:
@@ -632,7 +657,9 @@ def transcribe(pcm24: bytes) -> str:
         if not text:
             return ""
         # Cheap language tag from script: kana => Japanese, CJK => Chinese.
-        if any("\u3040" <= ch <= "\u30ff" for ch in text):
+        if language != "auto":
+            lang = language
+        elif any("\u3040" <= ch <= "\u30ff" for ch in text):
             lang = "ja"
         elif any("\u4e00" <= ch <= "\u9fff" for ch in text):
             lang = "zh"
@@ -674,7 +701,10 @@ async def page_turn(conn, config, tts, brain, history) -> None:
     await conn.send(json.dumps({"type": "status", "status": "thinking…"}))
     # Transcribe once with SenseVoice: show the user's words in their bubble
     # and pass the same transcript to the brain (language rule + tools).
-    said = await asyncio.to_thread(transcribe, bytes(buf))
+    language = config.get("ASR_LANGUAGE", "auto").strip().lower()
+    if language not in {"auto", "en", "ja", "zh", "yue", "ko"}:
+        language = "auto"
+    said = await asyncio.to_thread(transcribe, bytes(buf), language)
     heard = said_display(said)
     await conn.send(json.dumps({"type": "heard", "text": heard or "…"}))
 

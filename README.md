@@ -85,6 +85,9 @@ downloads `mmproj-BF16.gguf` from Unsloth's Gemma 4 12B Instruct GGUF repo;
 the projector is compatible with the uncensored text weights. Use a
 llama.cpp build from 2026-06-04 or newer for Gemma 4 Unified support.
 
+Set `ASR_LANGUAGE=en` in `.env` to recognize English, `ja` for Japanese,
+or `auto` to detect the spoken language. Restart the relay after changing it.
+
 `TTS_BACKEND=zonos3` is the default. It clones Aiko from `models/aiko.wav`
 and loads the ZONOS3 steering bundle. To compare Irodori, stop the app, set
 `TTS_BACKEND=irodori` in `.env`, and run `./launch.sh` again. Set it back to
