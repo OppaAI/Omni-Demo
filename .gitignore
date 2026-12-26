@@ -14,3 +14,9 @@ memory.db
 memory.db-*
 knowledge.db
 knowledge.db-*
+
+# Local personal profile
+USER.md
+
+# Local demonstration indexes
+examples/.runtime/

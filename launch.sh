@@ -6,7 +6,11 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-set -a; [ -f "$ROOT/.env" ] && . "$ROOT/.env"; set +a
+CONFIG_FILE="${AIKO_CONFIG:-$ROOT/.env}"
+if [ -n "${AIKO_CONFIG:-}" ] && [ ! -f "$CONFIG_FILE" ]; then
+    echo "config file not found: $CONFIG_FILE" >&2; exit 1
+fi
+set -a; [ -f "$CONFIG_FILE" ] && . "$CONFIG_FILE"; set +a
 
 MODELS="${MODELS:-$ROOT/models}"
 BIN="${BIN:-$ROOT/bin}"

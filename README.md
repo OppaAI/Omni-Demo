@@ -27,6 +27,9 @@ knowledge base. Transcript streams as she thinks, audio follows per sentence.
   backend, runs tools/memory/knowledge.
 - `SOUL.md` — her persona and delivery-tag menu (loaded from the repo;
   `USER_NAME` is substituted from `.env`).
+- `USER.md` — optional local profile for facts and preferences about you;
+  loaded alongside `SOUL.md` at startup and gitignored. Set `USER_FILE` in
+  `.env` to use a different profile. Restart the relay after editing it.
 - `memory.py` — local layered personal memory (`memory.db`, SQLite + FTS5).
 - `embeddings.py` — shared local embedder: Voyage 4 Nano via `EMBED_URL`,
   with hashing fallback when the embedding server is down.
@@ -39,6 +42,8 @@ knowledge base. Transcript streams as she thinks, audio follows per sentence.
 - `index.html` — hands-free conversation page + Three.js avatar (`Aiko.vrm`). Your
   transcript appears in a blue bubble, Aiko's reply in a purple one.
 - `mic-worklet.js` — 24 kHz 16-bit mono PCM chunks.
+- `emotion.mjs` — maps Aiko's reply emojis and delivery tags to her VRM
+  expressions, blending them with her existing blinking and lip sync.
 - `setup.sh` — installs system/Python dependencies, downloads all weights
   into `models/`, puts binaries in `bin/`, builds the `aiko` voice profile,
   and writes `.env`.
@@ -78,11 +83,17 @@ downloads `mmproj-BF16.gguf` from Unsloth's Gemma 4 12B Instruct GGUF repo;
 the projector is compatible with the uncensored text weights. Use a
 llama.cpp build from 2026-06-04 or newer for Gemma 4 Unified support.
 
+Set `AIKO_TIMEZONE=America/Vancouver` in `.env` to use Vancouver's local time
+for date and time questions, including daylight saving time. If unset, Aiko
+uses the computer's local timezone. Restart the relay after changing it.
+
 Set `ASR_LANGUAGE=en` in `.env` to recognize English, `ja` for Japanese,
 or `auto` to detect the spoken language. Your existing `.env` takes precedence;
 restart the relay after changing it. Auto detection can misidentify short or
-noisy speech, so select the language you are speaking if that happens. The
-terminal reports the configured and detected language for each turn without
+noisy speech, so use the language selector beside the conversation button to
+choose English or Japanese for the next turn. “Default” uses `.env`; “Auto”
+attempts detection. The selector does not alter the transcript or `.env`.
+The terminal reports the configured and detected language for each turn without
 logging the transcript. If SenseVoice fails, its error is printed there.
 
 Click **Start conversation** to enable the microphone; Aiko greets you and
@@ -151,13 +162,13 @@ LD_LIBRARY_PATH=bin ./bin/speech serve \
 ./.venv/bin/python relay.py --port 8092
 ```
 
-Open http://localhost:8092, hold the mic button, talk, release. Your words
-appear via SenseVoice in the right-hand bubble; Aiko answers in the left one.
+Open http://localhost:8092 and start a conversation. Your words and Aiko's
+replies appear in the chat panel.
 
 ## Memory
 
-Persistent memory is disabled by default. Set `MEMORY_ENABLED=1` in `.env`
-only for a trusted single-user deployment: the memory database is shared by
+Persistent memory is enabled in this local installation with `MEMORY_ENABLED=1`.
+The software default remains off; enable it only for a trusted single-user deployment: the memory database is shared by
 all connections and has no user or tenant isolation. Conversation history is
 separate for each WebSocket connection and is lost when it disconnects. This
 app has no authentication or document-level access control; do not expose it
@@ -241,6 +252,42 @@ duplicates are ignored, failures are logged and leave the turn
 unextracted. `MEMORY_EXTRACT_DISABLE_THINKING=0` keeps model thinking on
 for endpoints that need it.
 
+## Web search
+
+Aiko can search through the existing local SearXNG service. For example, say
+“Search the web for the latest ROS 2 release.” Search snippets are sent to the
+model, and source links appear below the answer in chat; Aiko does not read the
+full pages in this first version. Search terms go to SearXNG and its configured
+search providers. Set `SEARXNG_URL` in `.env` to change the default
+`http://127.0.0.1:8888`, or `WEB_SEARCH_ENABLED=0` to disable search. Restart
+the relay after changes. The fictional industry demos disable web search.
+
+## Fictional industry demonstrations
+
+Three example deployments are provided in `examples/industrial/`:
+
+- **Manufacturing visitor guide**: reception, parking, deliveries, and site access.
+- **Hotel guest guide**: check-in, breakfast, Wi-Fi, and front-desk requests.
+- **Workplace facilities guide**: meeting rooms, lost property, and accessibility.
+
+These are fictional demonstrations. To try one, stop the current launcher and run:
+
+```bash
+./launch-demo.sh manufacturing  # or hotel / facilities
+```
+
+Each demo selects its own persona and Markdown knowledge folder, stores its
+index separately in `examples/.runtime/`, and disables personal memory. It
+uses a generic visitor profile instead of your personal `USER.md`. Stop the
+demo and run `./launch.sh` to return to your normal setup. Example questions:
+“Where do visitors park?”, “When is check-out?”, and “Where are meeting rooms?”
+Try asking about an unknown policy too: Aiko should say she doesn't know.
+
+These are local prototypes, not production-ready deployments: authentication,
+access control, data isolation, operational integrations and evaluation are
+not implemented by the demos. Replace the fictional content with approved,
+current organization-specific material before any real use.
+
 ## Knowledge base (Obsidian archive / "second brain")
 
 The knowledge base is the **curated reference archive** — company/visitor
@@ -272,9 +319,8 @@ edit in Obsidian, and only changed notes are re-embedded.
 
 Memory vs knowledge base: `memory.db` is Aiko's personal/conversational
 memory (what was said, facts about you, entity graph); `knowledge.db` is
-the company/visitor document archive. They are separate stores so chat
-memory never leaks into visitor answers, but both feed the same prompt
-and shared embedder. Think of the KB as the curated "second brain" /
+the company/visitor document archive. They are separate stores, but both can contribute to the same prompt; this is
+not access control or tenant isolation. Think of the KB as the curated "second brain" /
 front-desk handbook rather than a second copy of her memories.
 
 - Every turn automatically injects the top matching excerpts into her

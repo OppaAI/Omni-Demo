@@ -616,3 +616,15 @@ def test_context_for_reranks_a_wider_pool(tmp_path):
     assert seen_sizes == [13]  # top + _RERANK_POOL_EXTRA pool
     lines = [l for l in ctx.splitlines() if l.startswith("- ")]
     assert len(lines) == 5  # cut back to top after reranking
+
+
+def test_episodic_memory_survives_reopening(tmp_path):
+    path = tmp_path / 'persistent.db'
+    first = MemoryStore(path)
+    first.save_turn('My favorite color is teal.', 'I will remember teal.')
+    first.close()
+    second = MemoryStore(path)
+    rows = second.db.execute('SELECT user_text, reply_text FROM episodic').fetchall()
+    assert rows == [('My favorite color is teal.', 'I will remember teal.')]
+    assert any('teal' in hit['text'].lower() for hit in second.recall('favorite color teal'))
+    second.close()

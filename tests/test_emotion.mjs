@@ -1,0 +1,10 @@
+import assert from 'node:assert/strict';
+import { emotionFor } from '../emotion.mjs';
+assert.equal(emotionFor('😊: Hello!'), 'happy');
+assert.equal(emotionFor('😭: That hurts.'), 'sad');
+assert.equal(emotionFor('🤔: Let me think.'), 'neutral');
+assert.equal(emotionFor('[gasp, alarmed] Wait!', 'happy'), 'surprised');
+assert.equal(emotionFor('[angry] Please stop.', 'happy'), 'angry');
+assert.equal(emotionFor('A second sentence.', 'sad'), 'sad');
+assert.equal(emotionFor('[calm, gentle] It is okay.'), 'relaxed');
+console.log('Emotion mapping passed');

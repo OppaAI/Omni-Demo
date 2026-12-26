@@ -23,12 +23,16 @@
     border-radius: 10px; padding: 6px 10px; }
   .who { font-size: 11px; color: #889; }
   .txt { white-space: pre-wrap; }
+  .sources { margin-top: 8px; font-size: 12px; }
+  .sources a { display: block; color: #9dd8ff; overflow-wrap: anywhere; }
   .you .who { color: #8fc9ff; }
   .you .txt { color: #d6ecff; }
   .model .who { color: #d9b8ff; }
   .model .txt { color: #f0e6ff; }
   .sys { color: #9b8fb5; font-size: 12px; }
   #controls { padding: 10px 14px; display: flex; gap: 8px; }
+  #speech-language { max-width: 105px; background: #2a1d45; color: #e8e3f0;
+    border: 1px solid #4a3670; border-radius: 8px; padding: 8px; }
   button { background: #2a1d45; color: #e8e3f0; border: 1px solid #4a3670;
     border-radius: 8px; padding: 10px 14px; cursor: pointer; }
   button:active, #talk.listening { background: #6b1f4d; border-color: #b03a7c; }
@@ -53,6 +57,12 @@
   <div id="chat"></div>
   <div id="controls">
     <button id="talk">Start conversation</button>
+    <select id="speech-language" aria-label="Speech recognition language" title="Speech recognition language">
+      <option value="default">Default</option>
+      <option value="auto">Auto</option>
+      <option value="en">English</option>
+      <option value="ja">日本語</option>
+    </select>
   </div>
 </div>
 <script type="module">
@@ -60,6 +70,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
+import { emotionFor } from './emotion.mjs';
 
 const $ = (id) => document.getElementById(id);
 const chat = $('chat');
@@ -226,6 +237,29 @@ loader.load('./Aiko.vrm', (gltf) => {
   setTimeout(() => { bowT = 0; }, 1500);
 }, undefined, (e) => { $('load').textContent = 'VRM load failed: ' + e.message; });
 
+// The VRM 0.x loader maps joy/fun/sorrow to happy/relaxed/sad.
+const emotionNames = ['happy', 'relaxed', 'sad', 'angry', 'surprised'];
+let emotionTarget = 'neutral';
+const emotionWeights = Object.fromEntries(emotionNames.map(name => [name, 0]));
+let emotionTimer = null;
+let replyEmotion = 'neutral';
+function setEmotion(name) {
+  clearTimeout(emotionTimer);
+  emotionTarget = emotionNames.includes(name) ? name : 'neutral';
+}
+function applyEmotion(dt) {
+  const em = vrm?.expressionManager;
+  if (!em) return;
+  for (const name of emotionNames) {
+    const target = name === emotionTarget ? 0.65 : 0;
+    emotionWeights[name] += (target - emotionWeights[name]) * (1 - Math.exp(-6 * dt));
+    // The VRM's surprised expression is custom and retains its original name.
+    const key = name === 'surprised' && !em.getExpression('surprised')
+      ? 'Surprised' : name;
+    if (em.getExpression(key)) em.setValue(key, emotionWeights[name]);
+  }
+}
+
 let mouthOpen = 0, mouthTarget = 0;
 const clock = new THREE.Clock();
 let lastT = performance.now();
@@ -240,6 +274,7 @@ function animate() {
     computeVitality();
     composePose();
     applyBlink(dt);
+    applyEmotion(dt);
     // lip sync: playback RMS drives the 'aa' mouth
     if (state.analyser) {
       const a = new Float32Array(state.analyser.fftSize);
@@ -270,6 +305,23 @@ function bubble(kind, who, text) {
 }
 let streamingBubble = null;
 let currentUserBubble = null;
+let replySources = [];
+function renderSources() {
+  if (!streamingBubble || !replySources.length) return;
+  let list = streamingBubble.querySelector('.sources');
+  if (!list) { list = document.createElement('div'); list.className = 'sources'; streamingBubble.append(list); }
+  list.replaceChildren();
+  const title = document.createElement('div'); title.textContent = 'Search sources'; list.append(title);
+  for (const source of replySources) {
+    try {
+      const url = new URL(source.url);
+      if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) continue;
+      const link = document.createElement('a'); link.href = url.href;
+      link.target = '_blank'; link.rel = 'noopener noreferrer';
+      link.textContent = source.title || url.hostname; list.append(link);
+    } catch (_) { /* Ignore malformed links. */ }
+  }
+}
 function setBubbleText(div, text) {
   if (div) div.querySelector('.txt').textContent = text;
 }
@@ -279,6 +331,7 @@ function streamModel(text) {
   } else {
     setBubbleText(streamingBubble, text);
   }
+  renderSources();
   chat.scrollTop = chat.scrollHeight;
 }
 const system = (t) => bubble('sys', '', t);
@@ -296,16 +349,18 @@ function stopPlayback() {
   if (state.source) { try { state.source.stop(); } catch (_) {} state.source = null; }
   playChain = Promise.resolve();
 }
-function playWav(data, turn) {
+function playWav(data, turn, emotion) {
   playChain = playChain.then(async () => {
     if (turn !== state.turn || !state.live) return;
     const bytes = Uint8Array.from(atob(data), c => c.charCodeAt(0));
     const decoded = await state.ctx.decodeAudioData(bytes.buffer.slice(0));
     if (turn !== state.turn || !state.live) return;
+    setEmotion(emotion);
     const source = state.ctx.createBufferSource();
     state.source = source; source.buffer = decoded; source.connect(state.analyser);
     await new Promise(resolve => { source.onended = resolve; source.start(); });
     if (state.source === source) state.source = null;
+    if (turn === state.turn) emotionTimer = setTimeout(() => setEmotion('neutral'), 2500);
   }).catch(e => system('Playback error: ' + e.message));
 }
 function ensureCtx() {
@@ -323,10 +378,11 @@ function connect() {
     const f = JSON.parse(ev.data);
     if (f.turn_id !== state.turn) return;
     if (f.type === 'status') { system(f.status); return; }
-    if (f.type === 'transcript') { streamModel(f.text); return; }
+    if (f.type === 'sources') { replySources = Array.isArray(f.sources) ? f.sources : []; renderSources(); return; }
+    if (f.type === 'transcript') { replyEmotion = emotionFor(f.text); setEmotion(replyEmotion); streamModel(f.text); return; }
     if (f.type === 'transcript_done') { if (f.text) streamModel(f.text); streamingBubble = null; return; }
     if (f.type === 'heard') { if (currentUserBubble) setBubbleText(currentUserBubble, f.text); return; }
-    if (f.type === 'audio') playWav(f.data, f.turn_id);
+    if (f.type === 'audio') playWav(f.data, f.turn_id, emotionFor(f.text, replyEmotion));
   };
   ws.onclose = () => {
     if (state.ws !== ws) return;
@@ -354,12 +410,13 @@ async function micSetup() {
   worklet.port.onmessage = ({data}) => {
     if (!state.live || state.ws?.readyState !== WebSocket.OPEN) return;
     if (data.type === 'speech-start') {
-      stopPlayback(); state.turn++;
-      streamingBubble = null;
+      stopPlayback(); setEmotion('neutral'); replyEmotion = 'neutral'; state.turn++;
+      streamingBubble = null; replySources = [];
       currentUserBubble = bubble('you', 'You', '…');
+      state.inputLanguage = $('speech-language').value;
       state.ws.send(JSON.stringify({type: 'start_turn', turn_id: state.turn}));
     } else if (data.type === 'audio') {
-      state.ws.send(JSON.stringify({type: 'audio_chunk', turn_id: state.turn, data: b64(data.data)}));
+      state.ws.send(JSON.stringify({type: 'audio_chunk', turn_id: state.turn, language: state.inputLanguage, data: b64(data.data)}));
     } else if (data.type === 'stopped') {
       state.ws.send(JSON.stringify({type: 'end_turn', turn_id: state.turn}));
     }
@@ -367,7 +424,7 @@ async function micSetup() {
 }
 const talk = $('talk');
 function stopConversation() {
-  state.live = false; state.turn++; stopPlayback();
+  state.live = false; state.turn++; stopPlayback(); setEmotion('neutral'); replyEmotion = 'neutral'; replySources = [];
   if (state.worklet) state.worklet.port.postMessage('auto-off');
   if (state.mic) { state.mic.getTracks().forEach(t => t.stop()); state.mic = null; }
   if (state.ws) { const ws = state.ws; state.ws = null; ws.close(); }

@@ -220,3 +220,80 @@ def test_reply_skips_empty_audio_fragments(monkeypatch):
     conn = Connection()
     asyncio.run(relay.page_turn(conn, {}, Voice(), Brain(), []))
     assert len([f for f in conn.sent if f["type"] == "audio"]) == 1
+
+
+def test_user_profile_is_optional_and_reads_configured_path(tmp_path):
+    profile = tmp_path / 'USER.md'
+    assert relay.load_user_profile({'USER_FILE': str(profile)}) == ''
+    profile.write_text('# User\nPreferred address: Oppa.\n', encoding='utf-8')
+    assert relay.load_user_profile({'USER_FILE': str(profile)}) == '# User\nPreferred address: Oppa.'
+
+
+def test_clock_questions_are_grounded_and_use_configured_timezone(monkeypatch):
+    seen = []
+    def fake_clock(name, args, **kwargs):
+        seen.append((name, kwargs.get('timezone_name')))
+        return '2026-12-25T18:00:00-08:00'
+    monkeypatch.setattr(relay, 'run_tool', fake_clock)
+    monkeypatch.setattr(relay, 'pcm24_to_wav16', lambda _: (_ for _ in ()).throw(AssertionError('unnecessary model call')))
+    brain = relay.GemmaBrain('http://example', '', timezone_name='America/Vancouver')
+    history = []
+    result = list(brain.iter_pieces(b'pcm', said='[en] do you know what day is it today', history=history))
+    assert result == ['😊: Today is Friday, December 25, 2026.']
+    assert seen == [('check_time', 'America/Vancouver')]
+    assert history[-1]['content'] == result[0]
+    assert '金曜日' in relay.clock_answer('2026-12-25T18:00:00-08:00', 'date', True)
+
+
+def test_clock_routing_does_not_capture_unrelated_questions():
+    assert relay.clock_question('[en] what day is it today') == 'date'
+    assert relay.clock_question('[en] what time is it') == 'time'
+    assert relay.clock_question('[ja] 今日何曜日ですか') == 'date'
+    assert relay.clock_question('[en] what day is the party') == ''
+    assert relay.clock_question('[en] how was your day') == ''
+    assert relay.clock_question('[en] what day is it and what is the weather') == ''
+
+
+def test_clock_tool_reports_dst_in_vancouver():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    result = relay.run_tool('check_time', {}, timezone_name='America/Vancouver')
+    actual = datetime.fromisoformat(result)
+    assert actual.utcoffset() == actual.astimezone(ZoneInfo('America/Vancouver')).utcoffset()
+
+
+def test_irodori_removes_emoji_separator_from_japanese(monkeypatch):
+    payloads = []
+    class Response:
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def read(self): return b'wav'
+    def urlopen(request, timeout):
+        payloads.append(json.loads(request.data))
+        return Response()
+    monkeypatch.setattr(relay.urllib.request, 'urlopen', urlopen)
+    relay.IrodoriTTS('http://example', 'aiko').speak('😊: [calm, gentle] そう言ってくれるの、すごく嬉しい。')
+    assert payloads[0]['voice'] == 'aiko'
+    assert payloads[0]['input'] == '[calm, gentle] そう言ってくれるの、すごく嬉しい。'
+
+
+def test_speech_language_can_be_selected_per_turn(monkeypatch):
+    import base64
+    class Connection:
+        def __init__(self, lang):
+            self.frames = iter([json.dumps({'type':'audio_chunk', 'language':lang, 'data':base64.b64encode(b'00').decode()}), json.dumps({'type':'end_turn'})])
+            self.sent = []
+        async def recv(self): return next(self.frames)
+        async def send(self, data): self.sent.append(json.loads(data))
+    class Brain:
+        def iter_pieces(self, *args, **kwargs): yield 'Hello.'
+    class TTS:
+        def speak(self, text): return b'wav'
+    languages = []
+    def transcribe(pcm, language):
+        languages.append(language)
+        return '[en] hello'
+    monkeypatch.setattr(relay, 'transcribe', transcribe)
+    for selected in ('en', 'ja', 'auto', 'invalid'):
+        asyncio.run(relay.page_turn(Connection(selected), {'ASR_LANGUAGE':'en'}, TTS(), Brain(), []))
+    assert languages == ['en', 'ja', 'auto', 'en']
