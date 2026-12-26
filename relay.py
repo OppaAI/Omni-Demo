@@ -870,9 +870,15 @@ async def main(host: str, port: int, config: dict) -> None:
                 "KNOWLEDGE_DB", str(ROOT / "knowledge.db")))
             knowledge = KnowledgeBase(kb_dir, db_path=kb_db,
                                      reranker=rerank_hook)
+            if knowledge._vec_ready:
+                vec_status = "on"
+            elif knowledge._vec_mod is not None:
+                vec_status = "loaded, no chunks yet" if not knowledge.chunk_count else "loaded"
+            else:
+                vec_status = "off"
             print(f"knowledge ready ({knowledge.chunk_count} chunks from "
                   f"{kb_dir}, model {knowledge.embed_model}, sqlite-vec "
-                  f"{'on' if knowledge._vec_ready else 'off'})", flush=True)
+                  f"{vec_status})", flush=True)
         except Exception as exc:  # noqa: BLE001
             print(f"knowledge disabled: {exc}", flush=True)
     brain = GemmaBrain(
