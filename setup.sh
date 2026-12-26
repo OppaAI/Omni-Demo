@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # setup.sh — install every dependency and put everything under this repo:
 #   models/  brain (Gemma 4 12B), embeddings (Voyage 4 Nano), voice
-#            (Irodori v5 Q8 + ZONOS3), voice profile (aiko.voice.gguf), ASR
+#            (Irodori v5 Q8), voice profile (aiko.voice.gguf), ASR
 #            (SenseVoice) and the voice reference wav
 #   bin/     llama-server, speech (speech.cpp), sense-voice-main
-#   ../zonos3-src/ ZONOS3 source/build checkout (kept outside this repo)
 # Idempotent: existing files are kept. Overridable via env vars:
-#   MODELS, BIN, ZONOS_SRC, REF_WAV, SPEECH_VERSION, LLAMA_RELEASE,
+#   MODELS, BIN, REF_WAV, SPEECH_VERSION, LLAMA_RELEASE,
 #   GEMMA_DIR, EMBED_DIR.
 set -euo pipefail
 
@@ -17,12 +16,9 @@ GEMMA_DIR="${GEMMA_DIR:-$MODELS/gemma-4-12b-uncensored}"
 EMBED_DIR="${EMBED_DIR:-$MODELS/voyage-4-nano}"
 IRODORI_DIR="$MODELS/irodori"
 SENSEVOICE_DIR="$MODELS/sensevoice"
-ZONOS_DIR="$MODELS/zonos3"
-ZONOS_SRC="${ZONOS_SRC:-$(dirname "$ROOT")/zonos3-src}"
 REF_WAV="${REF_WAV:-$MODELS/aiko.wav}"
 SPEECH_VERSION="${SPEECH_VERSION:-0.20.0}"
 LLAMA_RELEASE="${LLAMA_RELEASE:-b13708}"
-ZONOS_CUDA_ARCH="${ZONOS_CUDA_ARCH:-86}"
 
 # --- system prerequisites (install via apt when missing) ----------------
 missing=()
@@ -180,41 +176,11 @@ if [ ! -x "$BIN/llama/llama-server" ]; then
     fi
 fi
 
-# --- ZONOS3 native TTS runtime with voice/emotion steering ---------------
-ZONOS_BUILD="$ZONOS_SRC/servers/ggml/build-cuda"
-ZONOS_SERVER="$ZONOS_BUILD/zonos3-server"
-if [ ! -x "$ZONOS_SERVER" ]; then
-    if [ ! -d "$ZONOS_SRC/.git" ]; then
-        git clone --depth 1 https://github.com/Zyphra/ZONOS3-Mini.git \
-            "$ZONOS_SRC"
-    fi
-    git -C "$ZONOS_SRC" submodule update --init \
-        servers/ggml/ggml third_party/zyphra-textnorm
-    cmake -S "$ZONOS_SRC/servers/ggml" -B "$ZONOS_BUILD" \
-        -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON \
-        -DCMAKE_CUDA_ARCHITECTURES="$ZONOS_CUDA_ARCH"
-    cmake --build "$ZONOS_BUILD" --target zonos3-server -j 2
-fi
-mkdir -p "$ZONOS_DIR"
-for file in gguf/backbone-ptq.gguf gguf/zac-keep2.gguf \
-            gguf/spk-encoder.gguf gguf/steer.gguf; do
-    if [ ! -f "$ZONOS_DIR/$file" ]; then
-        "$HF" download Zyphra/ZONOS3-Mini "$file" \
-            --local-dir "$ZONOS_DIR"
-    fi
-done
-
 # --- .env defaults (do not overwrite an existing .env) -------------------
 if [ ! -f "$ROOT/.env" ]; then
     cat > "$ROOT/.env" <<EOF
 BRAIN=gemma
 GEMMA_URL=http://127.0.0.1:18061
-TTS_BACKEND=zonos3
-ZONOS3_URL=http://127.0.0.1:18089
-ZONOS3_REFERENCE_WAV=$REF_WAV
-ZONOS3_LANGUAGE=en_us
-ZONOS3_CONTROLS=
-ZONOS3_CUDA_VISIBLE_DEVICES=1
 IRODORI_URL=http://127.0.0.1:18089
 IRODORI_VOICE=aiko
 EMBED_URL=http://127.0.0.1:18062

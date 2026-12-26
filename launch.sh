@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # launch.sh — start brain (Gemma 4 12B :18061) + embeddings (Voyage :18062)
-# + her voice (ZONOS3 or Irodori :18089) + relay (:8092).
+# + her voice (Irodori :18089) + relay (:8092).
 # Everything lives under this repo's models/ and bin/ (see setup.sh).
 # Ctrl-C stops everything it started.
 set -euo pipefail
@@ -16,11 +16,6 @@ SPEECH_DEVICE="${SPEECH_DEVICE:-Vulkan1}"
 GEMMA_DIR="${GEMMA_DIR:-$MODELS/gemma-4-12b-uncensored}"
 EMBED_DIR="$MODELS/voyage-4-nano"
 IRODORI_DIR="$MODELS/irodori"
-ZONOS_DIR="$MODELS/zonos3/gguf"
-ZONOS_SRC="${ZONOS_SRC:-$(dirname "$ROOT")/zonos3-src}"
-ZONOS_SERVER="${ZONOS_SERVER:-$ZONOS_SRC/servers/ggml/build-cuda/zonos3-server}"
-ZONOS_CUDA_VISIBLE_DEVICES="${ZONOS3_CUDA_VISIBLE_DEVICES:-1}"
-TTS_BACKEND="${TTS_BACKEND:-zonos3}"
 PORT="${PORT:-8092}"
 
 PIDS=()
@@ -87,30 +82,15 @@ if [ -f "$RERANKER_DIR/qwen3-reranker-0.6b-q8_0.gguf" ]; then
     wait_health "http://127.0.0.1:18063/health" reranker "${PIDS[-1]}" /tmp/omni-rerank.log
 fi
 
-if [ "$TTS_BACKEND" = "zonos3" ]; then
-    echo "starting ZONOS3 TTS with steering (:18089)..."
-    ZONOS_GGML_DIR="$(dirname "$ZONOS_SERVER")/ggml/src"
-    LD_LIBRARY_PATH="$ZONOS_GGML_DIR:$ZONOS_GGML_DIR/ggml-cuda${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-    CUDA_VISIBLE_DEVICES="$ZONOS_CUDA_VISIBLE_DEVICES" \
-        "$ZONOS_SERVER" "$ZONOS_DIR/backbone-ptq.gguf" \
-        --gpu --steer "$ZONOS_DIR/steer.gguf" \
-        --port 18089 --host 127.0.0.1 > /tmp/omni-tts.log 2>&1 &
-    TTS_HEALTH_URL="http://127.0.0.1:18089/v2/health"
-elif [ "$TTS_BACKEND" = "irodori" ]; then
-    echo "starting her voice (Irodori v5 :18089)..."
-    LD_LIBRARY_PATH="$BIN${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-        "$BIN/speech" serve \
-        "$IRODORI_DIR/Irodori-TTS-1.3B-v5-Q8_0.gguf" \
-        --add-voice aiko="$IRODORI_DIR/aiko.voice.gguf" \
-        --device "$SPEECH_DEVICE" \
-        --port 18089 --host 127.0.0.1 > /tmp/omni-tts.log 2>&1 &
-    TTS_HEALTH_URL="http://127.0.0.1:18089/health"
-else
-    echo "unsupported TTS_BACKEND=$TTS_BACKEND (use zonos3 or irodori)" >&2
-    exit 1
-fi
+echo "starting her voice (Irodori v5 :18089)..."
+LD_LIBRARY_PATH="$BIN${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+    "$BIN/speech" serve \
+    "$IRODORI_DIR/Irodori-TTS-1.3B-v5-Q8_0.gguf" \
+    --add-voice aiko="$IRODORI_DIR/aiko.voice.gguf" \
+    --device "$SPEECH_DEVICE" \
+    --port 18089 --host 127.0.0.1 > /tmp/omni-tts.log 2>&1 &
 PIDS+=($!)
-wait_health "$TTS_HEALTH_URL" "$TTS_BACKEND TTS" "${PIDS[-1]}" /tmp/omni-tts.log
+wait_health "http://127.0.0.1:18089/health" "Irodori TTS" "${PIDS[-1]}" /tmp/omni-tts.log
 
 echo "starting relay (http://localhost:$PORT)..."
 cd "$ROOT"

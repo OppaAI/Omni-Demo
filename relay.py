@@ -296,7 +296,7 @@ class GemmaBrain:
                 raise RuntimeError(f"gemma server not healthy: {resp.status}")
 
     def iter_pieces(self, pcm24: bytes, said: str | None = None,
-                    history: list | None = None):
+                    history: list | None = None, save_memory: bool = True):
         """Yield incremental reply text pieces (SSE from llama-server)."""
         if history is None:
             history = []
@@ -509,7 +509,7 @@ class GemmaBrain:
         history.append({"role": "user", "content": said_text or "[Audio turn]"})
         history.append({"role": "assistant", "content": final_text})
         del history[:-14]
-        if self.memory is not None and final_text:
+        if save_memory and self.memory is not None and final_text:
             self._save_q.put((said, final_text))
         yield final_text
 
@@ -531,9 +531,18 @@ class IrodoriTTS:
 
     def speak(self, text: str) -> bytes:
         """Text -> WAV bytes (48kHz) via Irodori-TTS server."""
+        spoken = sanitize(text)
+        # A dangling emoji or delivery tag isn't a sentence to synthesize.
+        # In particular, never replace an empty fragment with a greeting.
+        if not any(ch.isalnum() for ch in display_reply(spoken)):
+            return b""
+        # English tests showed that delivery markup can be spoken incorrectly.
+        # Preserve the expressive Japanese path, but send plain English text.
+        if not re.search(r"[\u3040-\u30ff]", spoken):
+            spoken = re.sub(r"^\s*[:;]\s*", "", display_reply(spoken))
         payload = json.dumps({
             "model": "Irodori-TTS-v5-Small",
-            "input": sanitize(text) or "Hello.",
+            "input": spoken,
             "voice": self.voice,
             "response_format": "wav",
         }).encode()
@@ -544,84 +553,11 @@ class IrodoriTTS:
             return resp.read()
 
 
-class Zonos3TTS:
-    """ZONOS3 native API with reference-voice cloning and steering."""
-
-    def __init__(self, base_url: str, reference_wav: str,
-                 language: str, controls: str):
-        self.base_url = base_url.rstrip("/")
-        self.reference_wav = reference_wav
-        self.language = language or "en_us"
-        self.controls = {}
-        for item in (controls or "").split(","):
-            if not item.strip():
-                continue
-            name, sep, dose = item.partition("=")
-            if not sep:
-                raise ValueError("ZONOS3_CONTROLS entries use name=dose")
-            self.controls[name.strip()] = float(dose.strip())
-
-    def speak(self, text: str) -> bytes:
-        """Text -> WAV bytes via the native ZONOS3 HTTP API."""
-        spoken = sanitize(text)
-        spoken = re.sub(r"^\s*:\s*", "", spoken)
-        delivery = ""
-        tag = re.match(r"^\[([^\]]+)\]\s*", spoken)
-        if tag:
-            delivery = tag.group(1).lower()
-            spoken = spoken[tag.end():]
-        # These are the corresponding directions in Zyphra's shipped
-        # studio steering bundle. Remove Irodori tags so they aren't spoken.
-        mood_controls = {}
-        if "sad" in delivery or "trembling" in delivery:
-            mood_controls = {"emotions.sad": 2.0, "mood.arousal": -1.0}
-        elif "alarm" in delivery or "scared" in delivery:
-            mood_controls = {"emotions.scared": 2.0,
-                             "emotions.surprised": 1.5,
-                             "mood.arousal": 2.0}
-        elif "angry" in delivery:
-            mood_controls = {"emotions.angry": 2.0, "mood.arousal": 2.0}
-        elif "whisper" in delivery or "conspiratorial" in delivery:
-            mood_controls = {"delivery.whisper": 2.0}
-        elif ("cheerful" in delivery or "playful" in delivery
-              or "giggle" in delivery or "chuckle" in delivery
-              or "amused" in delivery):
-            mood_controls = {"emotions.happy": 2.0, "mood.arousal": 1.5}
-        elif "calm" in delivery or "gentle" in delivery or "drowsy" in delivery:
-            mood_controls = {"mood.arousal": -1.5}
-        spoken = re.sub(r"\[[^\]]*\]", "", spoken)
-        spoken = re.sub(
-            r"</?(?:soft|whisper|slow|fast|forceful|emphasis|stress)>",
-            "", spoken, flags=re.IGNORECASE)
-        with open(self.reference_wav, "rb") as ref:
-            reference = base64.b64encode(ref.read()).decode("ascii")
-        payload = {
-            "text": spoken.strip() or "Hello.",
-            "language": self.language,
-            "format": "wav",
-            "stream": False,
-            "speaker_audio_base64": reference,
-            "speaker_mode": "embedding",
-        }
-        controls = {**self.controls, **mood_controls}
-        if controls:
-            payload["controls"] = controls
-        language = ("ja" if re.search(r"[\u3040-\u30ff]", spoken)
-                    else self.language)
-        payload["language"] = language
-        req = urllib.request.Request(
-            f"{self.base_url}/v2/generate", data=json.dumps(payload).encode(),
-            headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=300) as resp:
-            return resp.read()
-
-
 def display_reply(text: str) -> str:
     """Remove voice directions while keeping the words shown in chat."""
     text = re.sub(r"\[[^\]]{1,80}\]", "", text or "")
     text = re.sub(r"</?(?:soft|whisper|slow|fast|forceful|emphasis|stress)>",
                   "", text, flags=re.IGNORECASE)
-    text = re.sub(r"^[😊🤗😄🙂🎉✨💤🐾\s:]+", "", text)
     return re.sub(r"\s{2,}", " ", text).strip()
 
 
@@ -693,13 +629,25 @@ def transcribe(pcm24: bytes, language: str = "auto") -> str:
 
 
 async def page_turn(conn, config, tts, brain, history) -> None:
-    """One hold-to-talk turn: mic PCM -> brain text, her-voice out."""
+    """One speech turn: mic PCM -> brain text, her-voice out."""
     buf = bytearray()
     MAX_TURN_BYTES = int(20 * MIC_RATE * 2)  # cap turns at 20 s of audio
     capped = False
     while True:
         frame = json.loads(await conn.recv())
         ftype = frame.get("type")
+        if ftype == "greeting":
+            greeting = "😊: Hello! It's good to see you. How are you today?"
+            await conn.send(json.dumps({"type": "transcript", "text": greeting}))
+            try:
+                wav = await asyncio.to_thread(tts.speak, greeting)
+                await conn.send(json.dumps({"type": "audio", "text": greeting,
+                                            "data": base64.b64encode(wav).decode()}))
+            except Exception as exc:
+                print(f"Greeting TTS failed: {type(exc).__name__}: {exc}", flush=True)
+                await conn.send(json.dumps({"type": "status", "status": "Greeting voice unavailable."}))
+            await conn.send(json.dumps({"type": "transcript_done", "text": greeting}))
+            return
         if ftype == "audio_chunk":
             if capped:
                 continue  # discard tail until end_turn, no second reply
@@ -735,7 +683,8 @@ async def page_turn(conn, config, tts, brain, history) -> None:
 
     def producer() -> None:
         try:
-            for piece in brain.iter_pieces(bytes(buf), said=said, history=history):
+            for piece in brain.iter_pieces(bytes(buf), said=said, history=history,
+                                           save_memory=False):
                 loop.call_soon_threadsafe(piece_q.put_nowait, ("piece", piece))
         except Exception as exc:  # noqa: BLE001
             import traceback; traceback.print_exc()
@@ -779,6 +728,8 @@ async def page_turn(conn, config, tts, brain, history) -> None:
             await conn.send(json.dumps({"type": "status", "status":
                                         "Voice generation failed; the reply is shown above."}))
             break
+        if not wav:
+            continue
         await conn.send(json.dumps({
             "type": "audio",
             "text": sentence,
@@ -786,6 +737,8 @@ async def page_turn(conn, config, tts, brain, history) -> None:
         }))
     print(f"turn: reply {len(full)} chars, {full[:60]!r}", flush=True)
     await conn.send(json.dumps({"type": "transcript_done", "text": full_display}))
+    if getattr(brain, "memory", None) is not None:
+        brain._save_q.put((said, full))
 
 
 
@@ -797,6 +750,62 @@ async def handler(conn, config, tts, brain) -> None:
     except Exception as exc:  # noqa: BLE001 - keep the server alive per client
         import traceback; traceback.print_exc()
         print(f"session ended: {type(exc).__name__}: {exc}", flush=True)
+
+
+class TurnConnection:
+    """A private input queue and response identifier for one conversation turn."""
+    def __init__(self, connection, turn_id):
+        self.connection = connection
+        self.turn_id = turn_id
+        self.frames = asyncio.Queue()
+
+    async def recv(self):
+        return await self.frames.get()
+
+    async def send(self, data):
+        frame = json.loads(data)
+        frame["turn_id"] = self.turn_id
+        await self.connection.send(json.dumps(frame))
+
+
+async def realtime_handler(conn, config, tts, brain):
+    history = []
+    task = None
+    turn = None
+
+    async def run_turn(channel):
+        # A cancelled worker must not modify the active conversation history.
+        local_history = list(history)
+        await page_turn(channel, config, tts, brain, local_history)
+        history[:] = local_history
+
+    try:
+        async for raw in conn:
+            frame = json.loads(raw)
+            kind = frame.get("type")
+            if kind in ("start_turn", "greeting"):
+                if task and not task.done():
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
+                turn = TurnConnection(conn, frame.get("turn_id"))
+                task = asyncio.create_task(run_turn(turn))
+                if kind == "greeting":
+                    await turn.frames.put(raw)
+            elif kind in ("audio_chunk", "end_turn") and turn:
+                if frame.get("turn_id") == turn.turn_id:
+                    await turn.frames.put(raw)
+    except Exception as exc:
+        print(f"session ended: {type(exc).__name__}: {exc}", flush=True)
+    finally:
+        if task and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
 
 # --------------------------------------------------------------------------
@@ -876,19 +885,8 @@ def start_memory_maintenance(memory, config: dict, extractor=None,
 
 
 async def main(host: str, port: int, config: dict) -> None:
-    tts_backend = config.get("TTS_BACKEND", "zonos3").lower()
-    if tts_backend == "zonos3":
-        tts = Zonos3TTS(
-            config.get("ZONOS3_URL", "http://127.0.0.1:18089"),
-            config.get("ZONOS3_REFERENCE_WAV", "models/aiko.wav"),
-            config.get("ZONOS3_LANGUAGE", "en_us"),
-            config.get("ZONOS3_CONTROLS", ""),
-        )
-    elif tts_backend == "irodori":
-        tts = IrodoriTTS(config.get("IRODORI_URL", "http://127.0.0.1:18089"),
-                         config.get("IRODORI_VOICE", "aiko"))
-    else:
-        raise ValueError(f"unknown TTS_BACKEND: {tts_backend}")
+    tts = IrodoriTTS(config.get("IRODORI_URL", "http://127.0.0.1:18089"),
+                     config.get("IRODORI_VOICE", "aiko"))
     memory = None
     extractor = None
     rerank_hook = None
@@ -948,7 +946,7 @@ async def main(host: str, port: int, config: dict) -> None:
     origins = [f"http://localhost:{port}", f"http://127.0.0.1:{port}"]
     print(f"Open http://localhost:{port}", flush=True)
     async with serve(
-        lambda page: handler(page, config, tts, brain),
+        lambda page: realtime_handler(page, config, tts, brain),
         host, port, max_size=None, origins=origins,
         process_request=lambda conn, req: serve_static(conn, req, config),
     ):

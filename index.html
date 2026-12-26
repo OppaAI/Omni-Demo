@@ -52,7 +52,7 @@
   <div id="load">loading Aiko.vrm…</div>
   <div id="chat"></div>
   <div id="controls">
-    <button id="talk">Hold to talk</button>
+    <button id="talk">Start conversation</button>
   </div>
 </div>
 <script type="module">
@@ -222,7 +222,7 @@ loader.load('./Aiko.vrm', (gltf) => {
   vrm.scene.traverse((o) => { if (o.frustumCulled) o.frustumCulled = false; });
   vrm.scene.rotation.y = Math.PI;
   scene.add(vrm.scene);
-  $('load').textContent = 'Aiko ready — hold the mic button to talk';
+  $('load').textContent = 'Aiko ready — start a conversation';
   setTimeout(() => { bowT = 0; }, 1500);
 }, undefined, (e) => { $('load').textContent = 'VRM load failed: ' + e.message; });
 
@@ -283,165 +283,110 @@ function streamModel(text) {
 }
 const system = (t) => bubble('sys', '', t);
 
-const state = { ws: null, ctx: null, mic: null, worklet: null, live: false,
-                starting: false, held: false, busy: false, playing: false, analyser: null };
-
+const state = { ws: null, ctx: null, mic: null, worklet: null, analyser: null,
+                live: false, starting: false, turn: 0, source: null };
 function b64(bytes) {
-  let s = '';
-  const u = new Uint8Array(bytes);
+  let s = ''; const u = new Uint8Array(bytes);
   for (let i = 0; i < u.length; i += 0x8000)
     s += String.fromCharCode(...u.subarray(i, i + 0x8000));
   return btoa(s);
 }
-
-let pendingAudio = null;
 let playChain = Promise.resolve();
-async function playWav(data) {
-  playChain = playChain.then(() => playWavNow(data)).catch(() => {});
-  return playChain;
+function stopPlayback() {
+  if (state.source) { try { state.source.stop(); } catch (_) {} state.source = null; }
+  playChain = Promise.resolve();
 }
-async function playWavNow(data) {
-  if (state.ctx.state === 'suspended') {
-    // Autoplay policy: queue until the first user gesture resumes audio.
-    pendingAudio = data;
-    return;
-  }
-  const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
-  const ab = await state.ctx.decodeAudioData(bytes.buffer.slice(0));
-  const src = state.ctx.createBufferSource();
-  src.buffer = ab;
-  src.connect(state.analyser);
-  await new Promise((res) => { src.onended = res; src.start(); });
+function playWav(data, turn) {
+  playChain = playChain.then(async () => {
+    if (turn !== state.turn || !state.live) return;
+    const bytes = Uint8Array.from(atob(data), c => c.charCodeAt(0));
+    const decoded = await state.ctx.decodeAudioData(bytes.buffer.slice(0));
+    if (turn !== state.turn || !state.live) return;
+    const source = state.ctx.createBufferSource();
+    state.source = source; source.buffer = decoded; source.connect(state.analyser);
+    await new Promise(resolve => { source.onended = resolve; source.start(); });
+    if (state.source === source) state.source = null;
+  }).catch(e => system('Playback error: ' + e.message));
 }
-
-function connect() {
-  if (state.ws && state.ws.readyState === WebSocket.OPEN) return;
-  if (!state.ctx) {
-    state.ctx = new AudioContext({ sampleRate: RATE });
-    state.analyser = state.ctx.createAnalyser();
-    state.analyser.fftSize = 2048;
-    state.analyser.connect(state.ctx.destination);
-  }
-  const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
-  const ws = new WebSocket(`${scheme}://${location.host}/ws`);
-  state.ws = ws;
-  ws.onopen = () => system('Connected — hold the mic button to talk.');
-  ws.onclose = (e) => { state.live = false; state.busy = false; state.held = false; talk.classList.remove('listening'); system(`Disconnected (${e.code}).`); };
-  ws.onmessage = async (ev) => {
-    const f = JSON.parse(ev.data);
-    if (f.type === 'status') { system(f.status); return; }
-    if (f.type === 'transcript') { streamModel(f.text); return; }
-    if (f.type === 'transcript_done') {
-      if (f.text) streamModel(f.text);
-      else if (streamingBubble) setBubbleText(streamingBubble, 'Sorry, I could not answer. Please try again.');
-      streamingBubble = null;
-      state.busy = false;
-      return;
-    }
-    if (f.type === 'heard') {
-      if (!currentUserBubble) {
-        currentUserBubble = bubble('you', 'You', f.text);
-      } else {
-        setBubbleText(currentUserBubble, f.text);
-      }
-      chat.scrollTop = chat.scrollHeight;
-      return;
-    }
-    if (f.type === 'audio') {
-      state.playing = true;
-      try { await playWav(f.data); } catch (e) { system('Playback error: ' + e.message); }
-      state.playing = false;
-    }
-  };
-}
-
 function ensureCtx() {
   if (!state.ctx) {
-    state.ctx = new AudioContext({ sampleRate: RATE });
-    state.analyser = state.ctx.createAnalyser();
-    state.analyser.fftSize = 2048;
+    state.ctx = new AudioContext({sampleRate: RATE});
+    state.analyser = state.ctx.createAnalyser(); state.analyser.fftSize = 2048;
     state.analyser.connect(state.ctx.destination);
   }
 }
-
-async function micSetup() {
-  if (!navigator.mediaDevices?.getUserMedia) {
-    system("Microphone unavailable on this page: open http://localhost:8092 (mic needs a secure context).");
-    throw new Error("getUserMedia unavailable (insecure origin?)");
-  }
-  ensureCtx();
-  if (state.mic) return; // already streaming
-  await state.ctx.audioWorklet.addModule('/mic-worklet.js');
-  state.mic = await navigator.mediaDevices.getUserMedia({
-    audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+function connect() {
+  if (state.ws && state.ws.readyState === WebSocket.OPEN) return Promise.resolve();
+  const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
+  const ws = new WebSocket(`${scheme}://${location.host}/ws`); state.ws = ws;
+  ws.onmessage = ev => {
+    const f = JSON.parse(ev.data);
+    if (f.turn_id !== state.turn) return;
+    if (f.type === 'status') { system(f.status); return; }
+    if (f.type === 'transcript') { streamModel(f.text); return; }
+    if (f.type === 'transcript_done') { if (f.text) streamModel(f.text); streamingBubble = null; return; }
+    if (f.type === 'heard') { if (currentUserBubble) setBubbleText(currentUserBubble, f.text); return; }
+    if (f.type === 'audio') playWav(f.data, f.turn_id);
+  };
+  ws.onclose = () => {
+    if (state.ws !== ws) return;
+    stopConversation(); system('Disconnected.');
+  };
+  return new Promise((resolve, reject) => {
+    ws.onopen = resolve; ws.onerror = () => reject(new Error('Connection failed'));
   });
+}
+async function micSetup() {
+  if (!navigator.mediaDevices?.getUserMedia) throw new Error('Microphone unavailable on this page');
+  ensureCtx();
+  if (state.mic) return;
+  await state.ctx.audioWorklet.addModule('/mic-worklet.js');
+  state.mic = await navigator.mediaDevices.getUserMedia({audio: {
+    channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true
+  }});
+  const settings = state.mic.getAudioTracks()[0]?.getSettings();
+  if (settings?.echoCancellation === false)
+    system('Echo cancellation is unavailable; headphones can prevent false interruptions.');
   const worklet = new AudioWorkletNode(state.ctx, 'mic-processor');
-  const sink = state.ctx.createGain(); // keep the worklet rendering: unconnected nodes never process
-  sink.gain.value = 0;
-  state.ctx.createMediaStreamSource(state.mic).connect(worklet);
-  worklet.connect(sink);
-  sink.connect(state.ctx.destination);
+  const sink = state.ctx.createGain(); sink.gain.value = 0;
+  state.ctx.createMediaStreamSource(state.mic).connect(worklet); worklet.connect(sink); sink.connect(state.ctx.destination);
   state.worklet = worklet;
   worklet.port.onmessage = ({data}) => {
-    if (state.ws?.readyState !== WebSocket.OPEN) return;
-    if (data.type === 'audio') state.ws.send(JSON.stringify({ type: 'audio_chunk', data: b64(data.data) }));
-    if (data.type === 'stopped') state.ws.send(JSON.stringify({ type: 'end_turn' }));
+    if (!state.live || state.ws?.readyState !== WebSocket.OPEN) return;
+    if (data.type === 'speech-start') {
+      stopPlayback(); state.turn++;
+      streamingBubble = null;
+      currentUserBubble = bubble('you', 'You', '…');
+      state.ws.send(JSON.stringify({type: 'start_turn', turn_id: state.turn}));
+    } else if (data.type === 'audio') {
+      state.ws.send(JSON.stringify({type: 'audio_chunk', turn_id: state.turn, data: b64(data.data)}));
+    } else if (data.type === 'stopped') {
+      state.ws.send(JSON.stringify({type: 'end_turn', turn_id: state.turn}));
+    }
   };
 }
-
 const talk = $('talk');
-async function unlockAudio() {
-  if (state.ctx && state.ctx.state === 'suspended') {
-    await state.ctx.resume();
-    if (pendingAudio) { const d = pendingAudio; pendingAudio = null; playWav(d); }
-  }
+function stopConversation() {
+  state.live = false; state.turn++; stopPlayback();
+  if (state.worklet) state.worklet.port.postMessage('auto-off');
+  if (state.mic) { state.mic.getTracks().forEach(t => t.stop()); state.mic = null; }
+  if (state.ws) { const ws = state.ws; state.ws = null; ws.close(); }
+  talk.textContent = 'Start conversation'; talk.classList.remove('listening');
 }
-addEventListener('pointerdown', unlockAudio, { once: true });
-addEventListener('keydown', unlockAudio, { once: true });
-talk.addEventListener('pointerdown', async (event) => {
-  if (state.playing || state.busy || state.starting || state.live) return;
-  state.held = true;
+talk.addEventListener('click', async () => {
+  if (state.starting) return;
+  if (state.live) { stopConversation(); system('Microphone off.'); return; }
   state.starting = true;
-  talk.setPointerCapture(event.pointerId);
-  connect();
   try {
-    await micSetup();
-    await state.ctx.resume();
-    if (state.ws.readyState === WebSocket.CONNECTING) {
-      await new Promise((resolve, reject) => {
-        state.ws.addEventListener('open', resolve, {once: true});
-        state.ws.addEventListener('close', reject, {once: true});
-        state.ws.addEventListener('error', reject, {once: true});
-      });
-    }
-    if (!state.held) return;
-    if (state.ws.readyState !== WebSocket.OPEN) throw new Error('Not connected');
-    state.live = true;
-    state.busy = true;
-    state.worklet.port.postMessage('start');
-    talk.classList.add('listening');
-    system('Listening… release to send.');
-    currentUserBubble = bubble('you', 'You', '…');
-  } catch (e) {
-    system("Couldn't start the microphone: " + (e.message || e));
-  } finally {
-    state.starting = false;
-  }
+    ensureCtx(); await state.ctx.resume();
+    await micSetup(); await connect();
+    state.live = true; talk.textContent = 'Stop conversation'; talk.classList.add('listening');
+    system('Listening. Speak naturally; pause to send.');
+    state.turn++; state.ws.send(JSON.stringify({type: 'greeting', turn_id: state.turn}));
+    state.worklet.port.postMessage('auto-on');
+  } catch (e) { stopConversation(); system("Couldn't start conversation: " + (e.message || e)); }
+  finally { state.starting = false; }
 });
-function endTurn() {
-  state.held = false;
-  if (!state.live) return;
-  state.live = false;
-  talk.classList.remove('listening');
-  state.worklet.port.postMessage('stop');
-}
-talk.addEventListener('pointerup', endTurn);
-talk.addEventListener('pointercancel', endTurn);
-talk.addEventListener('lostpointercapture', endTurn);
-
-
-// Auto-connect on load so her proactive greeting fires immediately.
-connect();
 </script>
 </body>
 </html>

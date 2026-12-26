@@ -1,7 +1,7 @@
 # Omni Demo — Aiko, local voice companion (no cloud APIs)
 
 Browser mic → relay → **Gemma 4 12B uncensored** (llama.cpp, audio in, tools)
-→ **ZONOS3 Mini** (native GGML TTS; Irodori remains selectable) her voice → browser.
+→ **Irodori TTS** her voice → browser.
 Speech input is transcribed locally with **SenseVoice** so every turn shows
 what you said next to Aiko's reply.
 
@@ -12,7 +12,7 @@ Browser mic --(WS /ws)--> relay.py --(HTTP input_audio)--> Gemma 4 12B :18061 (l
                              ├─ embeddings.py --> Voyage 4 Nano :18062 (llama-server, 2048-dim)
                              ├─ rerank.py --> Qwen3-Reranker 0.6B Q8 :18063 (llama-server, yes/no logprob scoring)
                              ├─ tools: check_time, get_weather, search_knowledge
-                             └─ TTS_BACKEND --> ZONOS3 or Irodori :18089
+                             └─ Irodori TTS :18089
                              <--(WS: heard + transcript + WAV)--- browser
 ```
 
@@ -36,13 +36,12 @@ knowledge base. Transcript streams as she thinks, audio follows per sentence.
   SQLite + FTS5 + sqlite-vec, same embedding stack as memory).
 - `knowledge/` — drop Markdown notes here, or point `KNOWLEDGE_DIR` in `.env`
   at an Obsidian vault.
-- `index.html` — hold-to-talk page + Three.js avatar (`Aiko.vrm`). Your
+- `index.html` — hands-free conversation page + Three.js avatar (`Aiko.vrm`). Your
   transcript appears in a blue bubble, Aiko's reply in a purple one.
 - `mic-worklet.js` — 24 kHz 16-bit mono PCM chunks.
 - `setup.sh` — installs system/Python dependencies, downloads all weights
   into `models/`, puts binaries in `bin/`, builds the `aiko` voice profile,
-  keeps the ZONOS3 source/build checkout in the parent directory, and writes
-  `.env`.
+  and writes `.env`.
 - `launch.sh` — starts brain + embeddings + TTS + relay, Ctrl-C stops all.
 - `run.sh` — relay only (assumes brain/embeddings/TTS already running).
 - `models/`, `bin/`, `.venv/`, `.env`, `memory.db`, `knowledge.db` — local
@@ -58,8 +57,7 @@ venv, `ffmpeg`, `curl`, `unzip`, `git`, `cmake`, `make`, `g++`.
 ./launch.sh       # brain + embeddings + TTS + relay
 ```
 
-Models and app binaries live inside this repo. The ZONOS3 source checkout and
-server build live beside it at `../zonos3-src`:
+Models and app binaries live inside this repo:
 
 ```
 models/gemma-4-12b-uncensored/gemma-4-12B-it-uncensored-Q4_K_M.gguf
@@ -68,14 +66,9 @@ models/voyage-4-nano/voyage-4-nano-Q8_0.gguf
 models/qwen3-reranker/qwen3-reranker-0.6b-q8_0.gguf
 models/irodori/Irodori-TTS-1.3B-v5-Q8_0.gguf
 models/irodori/aiko.voice.gguf
-models/zonos3/gguf/backbone-ptq.gguf
-models/zonos3/gguf/zac-keep2.gguf
-models/zonos3/gguf/spk-encoder.gguf
-models/zonos3/gguf/steer.gguf
 models/sensevoice/sense-voice-small-q8_0.gguf
 models/aiko.wav                 # reference recording (not in git)
 bin/llama/llama-server
-../zonos3-src/servers/ggml/build-cuda/zonos3-server
 bin/speech (+ libspeech.so)
 bin/sense-voice-main
 ```
@@ -92,25 +85,17 @@ noisy speech, so select the language you are speaking if that happens. The
 terminal reports the configured and detected language for each turn without
 logging the transcript. If SenseVoice fails, its error is printed there.
 
-Hold the talk button until you finish speaking. On the first use, wait for the
-microphone permission prompt and the “Listening” message before speaking.
+Click **Start conversation** to enable the microphone; Aiko greets you and
+listens for speech. Pause for about 0.8 seconds to send a turn. Speaking during
+a reply stops its playback and starts a new turn. Click **Stop conversation**
+to release the microphone. The browser is asked to enable echo cancellation,
+noise suppression and automatic gain control; actual support depends on your
+browser and audio device. Headphones can reduce false interruptions from speakers.
+The simple level-based speech detector can be affected by background noise.
 Reload the page after updating the app so the browser loads the new worklet.
 
-`TTS_BACKEND=zonos3` is the default. It clones Aiko from `models/aiko.wav`
-and loads the ZONOS3 steering bundle. To compare Irodori, stop the app, set
-`TTS_BACKEND=irodori` in `.env`, and run `./launch.sh` again. Set it back to
-`zonos3` to return to ZONOS3.
-
-ZONOS3 emotion and delivery directions are available from its running server:
-
-```bash
-curl -s http://127.0.0.1:18089/v2/controls
-```
-
-The relay maps Aiko's existing `[bright, cheerful]`, `[soft trembling sad]`,
-`[playful, teasing]`, `[gasp, alarmed]`, and `[calm, gentle]` tags to ZONOS3
-mood controls. You can also set `ZONOS3_CONTROLS` to comma-separated
-direction and dose pairs, for example `emotions.happy=1.0`.
+Irodori supports delivery tags, but the relay sends plain English to avoid
+mispronunciations observed during testing. Japanese delivery tags are retained.
 
 The voice profile is built from a reference recording at `models/aiko.wav`
 (<=120 s; a trimmed copy is used if longer). To use a different recording:
@@ -305,16 +290,12 @@ front-desk handbook rather than a second copy of her memories.
 
 ## TTS backend note
 
-ZONOS3 runs through Zyphra's native GGML server with the `aiko.wav` reference
-and the emotion-steering bundle. Irodori v5 remains available through
-`TTS_BACKEND=irodori`; switch with `.env` and restart `launch.sh`.
 
 ## Credits / thanks
 
 - **Google DeepMind** — Gemma 4 models (weights under the Gemma Terms of Use).
 - **Aratako** — [Irodori-TTS](https://github.com/Aratako/Irodori-TTS) (MIT code; see model cards for weight terms) and the Semantic-DACVAE codec.
 - **nyosegawa** — [speech.cpp](https://github.com/nyosegawa/speech.cpp) (MIT), the C++/ggml Irodori runtime used here.
-- **Zyphra** — [ZONOS3 Mini](https://github.com/Zyphra/ZONOS3-Mini) native GGML runtime and steering controls.
 - **ggml-org** — [llama.cpp](https://github.com/ggml-org/llama.cpp) brain and embedding runtime.
 - **MongoDB / Voyage AI** — Voyage 4 Nano embedding model (Apache-2.0).
 - **lovemefan** — [SenseVoice.cpp](https://github.com/lovemefan/SenseVoice.cpp) and the GGUF conversions used for local ASR (SenseVoice model by FunAudioLLM/Alibaba).
