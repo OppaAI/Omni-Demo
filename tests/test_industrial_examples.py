@@ -16,6 +16,7 @@ def test_demo_config_isolates_personal_settings(tmp_path, monkeypatch):
     env = relay.load_env()
     assert env['MEMORY_ENABLED'] == '0'
     assert env['WEB_SEARCH_ENABLED'] == '0'
+    assert env['MCP_EMAIL_ENABLED'] == '0'
     assert env['USER_NAME'] == 'visitor'
     assert env['USER_FILE'].endswith('examples/industrial/visitor.md')
     assert env['SOUL_FILE'].endswith('examples/industrial/hotel/SOUL.md')

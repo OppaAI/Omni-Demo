@@ -5,7 +5,7 @@ import sys
 
 SCENARIOS = {'manufacturing', 'hotel', 'facilities'}
 OVERRIDES = {'SOUL_FILE', 'USER_FILE', 'USER_NAME', 'MEMORY_ENABLED',
-             'KNOWLEDGE_ENABLED', 'KNOWLEDGE_DIR', 'KNOWLEDGE_DB', 'WEB_SEARCH_ENABLED'}
+             'KNOWLEDGE_ENABLED', 'KNOWLEDGE_DIR', 'KNOWLEDGE_DB', 'WEB_SEARCH_ENABLED', 'MCP_EMAIL_ENABLED'}
 
 
 def create_config(root: Path, scenario: str, output: Path) -> None:
@@ -25,6 +25,7 @@ def create_config(root: Path, scenario: str, output: Path) -> None:
         'MEMORY_ENABLED': '0',
         'KNOWLEDGE_ENABLED': '1',
         'WEB_SEARCH_ENABLED': '0',
+        'MCP_EMAIL_ENABLED': '0',
         'KNOWLEDGE_DIR': demo / 'knowledge',
         'KNOWLEDGE_DB': runtime / f'{scenario}.db',
     }

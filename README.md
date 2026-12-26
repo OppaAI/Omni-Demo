@@ -97,7 +97,7 @@ The terminal reports the configured and detected language for each turn without
 logging the transcript. If SenseVoice fails, its error is printed there.
 
 Click **Start conversation** to enable the microphone; Aiko greets you and
-listens for speech. Pause for about 0.8 seconds to send a turn. Speaking during
+listens for speech. Pause for about 2.5 seconds to send a turn. Speaking during
 a reply stops its playback and starts a new turn. Click **Stop conversation**
 to release the microphone. The browser is asked to enable echo cancellation,
 noise suppression and automatic gain control; actual support depends on your
@@ -262,6 +262,22 @@ search providers. Set `SEARXNG_URL` in `.env` to change the default
 `http://127.0.0.1:8888`, or `WEB_SEARCH_ENABLED=0` to disable search. Restart
 the relay after changes. The fictional industry demos disable web search.
 
+## Read-only email through the demo's local MCP server
+
+The optional `MCP_EMAIL_ENABLED=1` setting starts this repo's own small MCP
+server over stdio. It connects directly to an IMAP mailbox using Python's
+standard library; it does not need Aiko-chan, its virtual environment, or its
+social MCP server. Configure `IMAP_HOST`, `IMAP_PORT` (usually `993`),
+`IMAP_USERNAME`, `IMAP_PASSWORD`, and optionally `IMAP_FOLDER` in this repo's
+`.env`. Use an app password when your mail provider requires one. Ask Aiko to
+check or read email to use it. Lists default to headers; reading a body requires
+a message ID. Only `read_email` is exposed, with read-only mailbox selection;
+sending, deleting and social posting are not connected. Email replies are not
+saved to persistent memory or subsequent conversation history, and web
+search/weather are disabled during an email turn. Email content remains
+untrusted, and the model may still misunderstand a request or summary. Industry
+demos force email MCP off. Set `MCP_EMAIL_ENABLED=0` and restart to disable it.
+
 ## Fictional industry demonstrations
 
 Three example deployments are provided in `examples/industrial/`:
@@ -277,7 +293,7 @@ These are fictional demonstrations. To try one, stop the current launcher and ru
 ```
 
 Each demo selects its own persona and Markdown knowledge folder, stores its
-index separately in `examples/.runtime/`, and disables personal memory. It
+index separately in `examples/.runtime/`, and disables personal memory, web search, and email MCP. It
 uses a generic visitor profile instead of your personal `USER.md`. Stop the
 demo and run `./launch.sh` to return to your normal setup. Example questions:
 “Where do visitors park?”, “When is check-out?”, and “Where are meeting rooms?”

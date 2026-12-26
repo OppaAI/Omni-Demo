@@ -56,7 +56,7 @@ class MicProcessor extends AudioWorkletProcessor {
       }
       this.quietSamples = loud ? 0 : this.quietSamples + channel.length;
       this.convert(channel);
-      if (this.quietSamples >= sampleRate * 0.8) {
+      if (this.quietSamples >= sampleRate * 2.5) {
         this.recording = false;
         if (this.weight) this.samples.push(this.sum / this.weight);
         this.flush();
