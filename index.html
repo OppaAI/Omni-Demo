@@ -37,6 +37,16 @@
     border-radius: 8px; padding: 10px 14px; cursor: pointer; }
   button:active, #talk.listening { background: #6b1f4d; border-color: #b03a7c; }
   #talk { flex: 1; user-select: none; touch-action: none; }
+  #camera { white-space: nowrap; }
+  #camera-dialog { width: min(92vw, 640px); padding: 16px; color: #e8e3f0;
+    background: #160d22; border: 1px solid #6b4c91; border-radius: 12px; }
+  #camera-dialog::backdrop { background: rgba(0,0,0,.78); }
+  #camera-view, #camera-preview { display: block; width: 100%; max-height: 65vh;
+    object-fit: contain; background: #08050b; border-radius: 8px; }
+  #camera-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+  #camera-preview[hidden], #camera-view[hidden] { display: none; }
+  .snapshot { display: block; width: min(240px, 70vw); max-height: 180px;
+    margin-top: 6px; object-fit: cover; border-radius: 7px; }
 </style>
 <script type="importmap">
 {
@@ -57,6 +67,7 @@
   <div id="chat"></div>
   <div id="controls">
     <button id="talk">Start conversation</button>
+    <button id="camera" title="Capture a snapshot to share with Aiko">Share snapshot</button>
     <select id="speech-language" aria-label="Speech recognition language" title="Speech recognition language">
       <option value="default">Default</option>
       <option value="auto">Auto</option>
@@ -65,6 +76,16 @@
     </select>
   </div>
 </div>
+<dialog id="camera-dialog">
+  <div id="camera-note">Camera is used only for this snapshot. Review it before sending.</div>
+  <video id="camera-view" autoplay playsinline></video>
+  <img id="camera-preview" alt="Snapshot preview" hidden>
+  <div id="camera-actions">
+    <button id="camera-cancel">Cancel</button>
+    <button id="camera-capture">Capture snapshot</button>
+    <button id="camera-send" hidden>Send to Aiko</button>
+  </div>
+</dialog>
 <script type="module">
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
@@ -338,6 +359,8 @@ const system = (t) => bubble('sys', '', t);
 
 const state = { ws: null, ctx: null, mic: null, worklet: null, analyser: null,
                 live: false, starting: false, turn: 0, source: null };
+let cameraStream = null;
+let capturedSnapshot = '';
 function b64(bytes) {
   let s = ''; const u = new Uint8Array(bytes);
   for (let i = 0; i < u.length; i += 0x8000)
@@ -423,7 +446,61 @@ async function micSetup() {
   };
 }
 const talk = $('talk');
+const cameraButton = $('camera');
+const cameraDialog = $('camera-dialog');
+const cameraView = $('camera-view');
+const cameraPreview = $('camera-preview');
+function stopCamera() {
+  if (cameraStream) cameraStream.getTracks().forEach(track => track.stop());
+  cameraStream = null; cameraView.srcObject = null;
+}
+function closeCameraDialog() {
+  stopCamera(); capturedSnapshot = '';
+  cameraPreview.removeAttribute('src'); cameraPreview.hidden = true;
+  cameraView.hidden = false; $('camera-capture').hidden = false; $('camera-send').hidden = true;
+  if (cameraDialog.open) cameraDialog.close();
+}
+cameraButton.addEventListener('click', async () => {
+  if (!state.live) { system('Start conversation before sharing a snapshot.'); return; }
+  try {
+    cameraStream = await navigator.mediaDevices.getUserMedia({video:{facingMode:'user'}, audio:false});
+    cameraView.srcObject = cameraStream; cameraView.hidden = false; cameraPreview.hidden = true;
+    $('camera-capture').hidden = false; $('camera-send').hidden = true;
+    cameraDialog.showModal();
+    await cameraView.play();
+  } catch (e) {
+    stopCamera(); system('Camera unavailable: ' + (e.message || e));
+  }
+});
+$('camera-capture').addEventListener('click', () => {
+  if (!cameraView.videoWidth || !cameraView.videoHeight) return;
+  const scale = Math.min(1, 1280 / cameraView.videoWidth, 960 / cameraView.videoHeight);
+  const shot = document.createElement('canvas');
+  shot.width = Math.round(cameraView.videoWidth * scale); shot.height = Math.round(cameraView.videoHeight * scale);
+  shot.getContext('2d').drawImage(cameraView, 0, 0, shot.width, shot.height);
+  capturedSnapshot = shot.toDataURL('image/jpeg', .78);
+  cameraPreview.src = capturedSnapshot; cameraPreview.hidden = false; cameraView.hidden = true;
+  stopCamera(); $('camera-capture').hidden = true; $('camera-send').hidden = false;
+});
+$('camera-cancel').addEventListener('click', closeCameraDialog);
+cameraDialog.addEventListener('cancel', closeCameraDialog);
+$('camera-send').addEventListener('click', () => {
+  if (!state.live || state.ws?.readyState !== WebSocket.OPEN || !capturedSnapshot) {
+    closeCameraDialog(); system('Snapshot was not sent.'); return;
+  }
+  const data = capturedSnapshot.split(',', 2)[1];
+  if (!data || data.length > 2_800_000) { closeCameraDialog(); system('Snapshot is too large to send.'); return; }
+  state.turn++; stopPlayback(); setEmotion('neutral'); replyEmotion = 'neutral'; replySources = [];
+  streamingBubble = null;
+  currentUserBubble = bubble('you', 'You', 'Shared a camera snapshot');
+  const thumb = document.createElement('img'); thumb.className = 'snapshot';
+  thumb.alt = 'Snapshot shared with Aiko'; thumb.src = capturedSnapshot; currentUserBubble.append(thumb);
+  state.ws.send(JSON.stringify({type:'image_turn', turn_id:state.turn,
+    language:$('speech-language').value, data}));
+  closeCameraDialog();
+});
 function stopConversation() {
+  closeCameraDialog();
   state.live = false; state.turn++; stopPlayback(); setEmotion('neutral'); replyEmotion = 'neutral'; replySources = [];
   if (state.worklet) state.worklet.port.postMessage('auto-off');
   if (state.mic) { state.mic.getTracks().forEach(t => t.stop()); state.mic = null; }
