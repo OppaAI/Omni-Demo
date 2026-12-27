@@ -108,11 +108,12 @@ Delivery colors: [soft breathy sigh] [long breathy sigh] [soft sigh]
 [gasp, alarmed] [sighing, relieved] [whispered, conspiratorial]
 [drowsy, warm] [sarcastically amused].
 Scoped tags bound a span: <soft>...</soft> (tender), <whisper>...</whisper>
-(secrets), <slow>...</slow> (weighty), <fast>...</fast> (hurried),
+(secrets), <fast>...</fast> (hurried),
 <forceful>...</forceful> (loud), <emphasis>...</emphasis> (stressed word),
 <stress>...</stress> (strong stress).
 
 Tags always go in SQUARE BRACKETS as a prefix at the start of a sentence,
 e.g. [bright, cheerful] Hello there! Never wrap words in <angle brackets>
-unless the tag word itself is one of the seven scoped ones: <soft>,
-<whisper>, <slow>, <fast>, <forceful>, <emphasis>, <stress>.
+unless the tag word itself is one of the six scoped ones: <soft>,
+<whisper>, <fast>, <forceful>, <emphasis>, <stress>.
+Never use <slow> tags; they change the voice.

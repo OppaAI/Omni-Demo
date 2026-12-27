@@ -414,3 +414,114 @@ def test_proactive_turn_does_not_transcribe_or_store_memory(monkeypatch):
     asyncio.run(relay.page_turn(Connection(), {}, Voice(), Brain(), []))
     assert any(frame['type'] == 'audio' for frame in sent)
     assert not any(frame['type'] == 'heard' for frame in sent)
+
+
+def test_typed_turn_bypasses_asr_and_preserves_camera(monkeypatch):
+    import base64
+    image = base64.b64encode(b'\xff\xd8test').decode()
+    class Connection:
+        def __init__(self): self.sent = []
+        async def recv(self): return json.dumps({'type': 'text_turn', 'text': '  What is this?  ', 'image': image})
+        async def send(self, message): self.sent.append(json.loads(message))
+    class Brain:
+        def iter_pieces(self, pcm, **kwargs):
+            assert pcm == b'' and kwargs['said'] == '[en] What is this?'
+            assert kwargs['text_input'] is True and kwargs['image_data'] == image
+            yield 'A cup.'
+    class Voice:
+        def speak(self, sentence): return b'wav'
+    def no_asr(*args): raise AssertionError('typed turn must not call ASR')
+    monkeypatch.setattr(relay, 'transcribe', no_asr)
+    conn = Connection()
+    asyncio.run(relay.page_turn(conn, {}, Voice(), Brain(), []))
+    assert any(item['type'] == 'audio' for item in conn.sent)
+    assert not any(item['type'] == 'heard' for item in conn.sent)
+
+
+def test_typed_model_request_has_no_audio_and_keeps_text_history(monkeypatch):
+    requests = []
+    class Response:
+        def __enter__(self):
+            return iter([b'data: {"choices":[{"delta":{"content":"Hello."}}]}\n', b'data: [DONE]\n'])
+        def __exit__(self, *args): pass
+    def urlopen(request, timeout):
+        requests.append(json.loads(request.data))
+        return Response()
+    monkeypatch.setattr(relay.urllib.request, 'urlopen', urlopen)
+    history = []
+    brain = relay.GemmaBrain('http://example', '')
+    list(brain.iter_pieces(b'', said='[en] Hello Aiko', history=history, text_input=True))
+    content = requests[0]['messages'][-1]['content']
+    assert [part['type'] for part in content] == ['text']
+    assert 'Hello Aiko' in content[0]['text'] and 'transcript' not in content[0]['text']
+    assert history[0]['content'] == 'Hello Aiko'
+
+
+def test_typed_camera_turn_does_not_retain_image(monkeypatch):
+    import base64
+    requests = []
+    class Response:
+        def __enter__(self):
+            return iter([b'data: {"choices":[{"delta":{"content":"A cup."}}]}\n', b'data: [DONE]\n'])
+        def __exit__(self, *args): pass
+    def urlopen(request, timeout):
+        requests.append(json.loads(request.data)); return Response()
+    monkeypatch.setattr(relay.urllib.request, 'urlopen', urlopen)
+    history = []
+    image = base64.b64encode(b'\xff\xd8test').decode()
+    list(relay.GemmaBrain('http://example', '').iter_pieces(b'', said='[en] What is this?', history=history, image_data=image, text_input=True))
+    content = requests[0]['messages'][-1]['content']
+    assert content[0]['type'] == 'image_url' and 'What is this?' in content[1]['text']
+    assert image not in json.dumps(history) and history[0]['content'] == 'What is this?'
+
+
+def test_invalid_typed_message_is_rejected():
+    class Connection:
+        def __init__(self, text): self.text, self.sent = text, []
+        async def recv(self): return json.dumps({'type': 'text_turn', 'text': self.text})
+        async def send(self, message): self.sent.append(json.loads(message))
+    for text in (' ', 'x' * 2001, None):
+        conn = Connection(text)
+        asyncio.run(relay.page_turn(conn, {}, None, None, []))
+        assert '1–2000' in conn.sent[0]['text']
+
+
+def test_typed_turn_interrupts_running_voice_turn(monkeypatch):
+    class Connection:
+        def __init__(self): self.frames, self.sent = asyncio.Queue(), []
+        def __aiter__(self): return self
+        async def __anext__(self):
+            frame = await self.frames.get()
+            if frame is None: raise StopAsyncIteration
+            return json.dumps(frame)
+        async def send(self, text): self.sent.append(json.loads(text))
+    async def fake_turn(conn, config, tts, brain, history):
+        frame = json.loads(await conn.recv())
+        if frame['type'] == 'audio_chunk': await asyncio.sleep(10)
+        else: await conn.send(json.dumps({'type': 'transcript_done', 'text': frame['text']}))
+    monkeypatch.setattr(relay, 'page_turn', fake_turn)
+    async def run():
+        conn = Connection()
+        task = asyncio.create_task(relay.realtime_handler(conn, {}, None, None))
+        for frame in ({'type':'start_turn', 'turn_id':1}, {'type':'audio_chunk', 'turn_id':1},
+                      {'type':'text_turn', 'turn_id':2, 'text':'Hello'}):
+            await conn.frames.put(frame); await asyncio.sleep(0.01)
+        await asyncio.sleep(0.03); await conn.frames.put(None); await task
+        assert conn.sent == [{'type':'transcript_done', 'text':'Hello', 'turn_id':2}]
+    asyncio.run(run())
+
+
+def test_irodori_removes_slow_tags_without_changing_japanese_voice(monkeypatch):
+    payloads = []
+    class Response:
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def read(self): return b'wav'
+    def urlopen(request, timeout):
+        payloads.append(json.loads(request.data))
+        return Response()
+    monkeypatch.setattr(relay.urllib.request, 'urlopen', urlopen)
+    voice = relay.IrodoriTTS('http://example', 'aiko')
+    voice.speak('[calm, gentle] <SLOW>こんにちは</slow>、<soft>元気ですか？</soft>')
+    assert payloads[0]['voice'] == 'aiko'
+    assert payloads[0]['input'] == '[calm, gentle] こんにちは、<soft>元気ですか？</soft>'

@@ -97,17 +97,19 @@ The terminal reports the configured and detected language for each turn without
 logging the transcript. If SenseVoice fails, its error is printed there.
 
 After Aiko bows, the demo starts the conversation automatically, requests microphone permission, and greets you. If the browser blocks automatic audio, click the microphone icon (**Enable microphone and sound**) and grant permission. A microphone control appears while she is listening. Pause for about 2.5 seconds to send a turn. Speaking during
-a reply stops its playback and starts a new turn. Click the microphone icon to release the microphone; use the enable control to resume. The browser is asked to enable echo cancellation,
+a reply stops its playback and starts a new turn. Click the microphone icon to mute voice input; click it again to resume. The browser is asked to enable echo cancellation,
 noise suppression and automatic gain control; actual support depends on your
 browser and audio device. Headphones can reduce false interruptions from speakers.
 The simple level-based speech detector can be affected by background noise.
 Reload the page after updating the app so the browser loads the new worklet.
+Type in **Message Aiko** and press Enter or Send to chat without speech recognition. Typed messages share the conversation history and interrupt an ongoing reply. The microphone can be muted while you type; if the camera is on, a current frame is also shared with each typed message.
+
 **Proactive** is on by default and lets Aiko offer one short follow-up after 30 seconds of quiet. She waits until playback finishes, allows at most one follow-up until you speak again, and keeps at least 60 seconds between follow-ups. Speak to interrupt her. You can turn it off with the **Proactive** button; it works only during a conversation. If the camera is on, a current frame is also sent with each proactive follow-up; frames are not retained in conversation history.
 
-Click **Turn camera on** during a conversation to attach one current camera frame to each spoken turn. The camera preview is hidden from the page, while the highlighted camera button shows when it is on. Aiko uses the speech transcript with that frame; this is sampled vision, not continuous video. Click **Turn camera off** or mute the microphone to release the camera. Live frames are sent to the local model for that turn and are not retained in conversation history.
+Click **Turn camera on** during a conversation to attach one current camera frame to each spoken turn. The camera preview is hidden from the page, while the highlighted camera button shows when it is on. Aiko uses the speech transcript with that frame; this is sampled vision, not continuous video. Click **Turn camera off** to release the camera. Live frames are sent to the local model for that turn and are not retained in conversation history.
 
 Irodori supports delivery tags, but the relay sends plain English to avoid
-mispronunciations observed during testing. Japanese delivery tags are retained.
+mispronunciations observed during testing. Japanese delivery tags are retained except for `<slow>` tags, which are removed to keep Aiko’s voice consistent.
 
 The voice profile is built from a reference recording at `models/aiko.wav`
 (<=120 s; a trimmed copy is used if longer). To use a different recording:
@@ -259,7 +261,7 @@ Aiko can search through the existing local SearXNG service. For example, say
 “Search the web for the latest ROS 2 release.” Search snippets are sent to the
 model, and source links appear below the answer in chat; Aiko does not read the
 full pages in this first version. Search terms go to SearXNG and its configured
-search providers. Set `SEARXNG_URL` in `.env` to change the default
+search providers. For follow-up searches that refer to an earlier topic, Aiko may include recent user messages in the search query so the service has context. Set `SEARXNG_URL` in `.env` to change the default
 `http://127.0.0.1:8888`, or `WEB_SEARCH_ENABLED=0` to disable search. Restart
 the relay after changes. The fictional industry demos disable web search.
 

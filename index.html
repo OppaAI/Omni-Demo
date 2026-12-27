@@ -31,6 +31,11 @@
   .model .txt { color: #f0e6ff; }
   .sys { color: #9b8fb5; font-size: 12px; }
   #controls { padding: 10px 14px; display: flex; gap: 8px; }
+  #text-form { display: flex; gap: 8px; padding: 0 14px; }
+  #text-input { min-width: 0; flex: 1; color: #e8e3f0; background: #201630;
+    border: 1px solid #4a3670; border-radius: 8px; padding: 9px 10px; font: inherit; }
+  #text-form button { padding: 8px 12px; }
+  #text-input:focus-visible, #text-form button:focus-visible { outline: 2px solid #e8b8f0; outline-offset: 2px; }
   #speech-language { max-width: 105px; background: #2a1d45; color: #e8e3f0;
     border: 1px solid #4a3670; border-radius: 8px; padding: 8px; }
   button { background: #2a1d45; color: #e8e3f0; border: 1px solid #4a3670;
@@ -65,6 +70,10 @@
   <div id="status">Not connected</div>
   <div id="load">loading Aiko.vrm…</div>
   <div id="chat"></div>
+  <form id="text-form">
+    <input id="text-input" type="text" maxlength="2000" autocomplete="off" aria-label="Message Aiko" placeholder="Message Aiko…">
+    <button type="submit" aria-label="Send message" title="Send message">Send</button>
+  </form>
   <video id="live-camera-view" autoplay playsinline muted hidden></video>
   <div id="controls">
     <button id="microphone" type="button" hidden aria-pressed="false" aria-label="Enable microphone and sound" title="Enable microphone and sound">
@@ -371,7 +380,7 @@ const system = (t) => bubble('sys', '', t);
 
 const state = { ws: null, ctx: null, mic: null, worklet: null, analyser: null,
                 live: false, starting: false, turn: 0, source: null,
-                busy: false, proactive: true, proactiveArmed: true, quietSince: 0, lastProactive: 0 };
+                voiceTurn: null, busy: false, proactive: true, proactiveArmed: true, quietSince: 0, lastProactive: 0 };
 let liveCameraStream = null;
 let cameraRequest = 0;
 function b64(bytes) {
@@ -458,19 +467,42 @@ async function micSetup() {
     if (!state.live || state.ws?.readyState !== WebSocket.OPEN) return;
     if (data.type === 'speech-start') {
       state.busy = true; state.proactiveArmed = true;
-      stopPlayback(); setEmotion('neutral'); replyEmotion = 'neutral'; state.turn++;
+      stopPlayback(); setEmotion('neutral'); replyEmotion = 'neutral'; state.turn++; state.voiceTurn = state.turn;
       streamingBubble = null; replySources = [];
       currentUserBubble = bubble('you', 'You', '…');
       state.inputLanguage = $('speech-language').value;
       state.ws.send(JSON.stringify({type: 'start_turn', turn_id: state.turn}));
-    } else if (data.type === 'audio') {
+    } else if (data.type === 'audio' && state.voiceTurn === state.turn) {
       state.ws.send(JSON.stringify({type: 'audio_chunk', turn_id: state.turn, language: state.inputLanguage, data: b64(data.data)}));
-    } else if (data.type === 'stopped') {
+    } else if (data.type === 'stopped' && state.voiceTurn === state.turn) {
+      state.voiceTurn = null;
       const frame = liveCameraFrame();
       state.ws.send(JSON.stringify({type: 'end_turn', turn_id: state.turn, image: frame}));
     }
   };
 }
+$('text-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const input = $('text-input'); const text = input.value.trim();
+  if (!text) return;
+  if (state.starting) { system('Please wait for Aiko to finish starting.'); return; }
+  try {
+    if (!state.live) {
+      ensureCtx(); await state.ctx.resume(); await connect();
+      state.live = true; state.quietSince = Date.now();
+      $('load').textContent = 'Aiko is ready';
+    }
+    if (state.ws?.readyState !== WebSocket.OPEN) throw new Error('Connection unavailable');
+    if (state.worklet && state.mic) { state.worklet.port.postMessage('auto-off'); state.worklet.port.postMessage('auto-on'); }
+    state.voiceTurn = null; state.busy = true; state.proactiveArmed = true;
+    stopPlayback(); setEmotion('neutral'); replyEmotion = 'neutral'; state.turn++;
+    streamingBubble = null; replySources = [];
+    currentUserBubble = bubble('you', 'You', text);
+    if (vrm && isGoodbye(text)) waveT = 0;
+    state.ws.send(JSON.stringify({type:'text_turn', turn_id:state.turn, text, image:liveCameraFrame()}));
+    input.value = '';
+  } catch (e) { system('Message not sent: ' + (e.message || e)); }
+});
 const microphoneButton = $('microphone');
 const proactiveButton = $('proactive');
 proactiveButton.addEventListener('click', () => {
@@ -521,7 +553,7 @@ liveCameraButton.addEventListener('click', async () => {
     liveCameraButton.setAttribute('aria-label', 'Turn camera off'); liveCameraButton.title = 'Turn camera off';
     stream.getVideoTracks()[0].addEventListener('ended', () => { if (liveCameraStream === stream) stopLiveCamera(); });
     await liveCameraView.play();
-    system('Camera on. A frame is shared with spoken turns and proactive follow-ups.');
+    system('Camera on. A frame is shared with spoken and typed turns and proactive follow-ups.');
   } catch (e) { if (request === cameraRequest) { stopLiveCamera(); system('Camera unavailable: ' + (e.message || e)); } }
 });
 function stopConversation() {
@@ -565,8 +597,22 @@ async function startConversation() {
 }
 microphoneButton.addEventListener('click', () => {
   if (state.starting) return;
-  if (state.live) { stopConversation(); system('Microphone off.'); }
-  else void startConversation();
+  if (state.live && state.mic) {
+    state.worklet?.port.postMessage('auto-off');
+    state.mic.getTracks().forEach(track => track.stop()); state.mic = null; state.voiceTurn = null;
+    microphoneButton.setAttribute('aria-pressed', 'false');
+    microphoneButton.setAttribute('aria-label', 'Enable microphone'); microphoneButton.title = 'Enable microphone';
+    system('Microphone off. You can still type.');
+  } else if (state.live) {
+    void (async () => {
+      try {
+        await state.ctx.resume(); await micSetup(); state.worklet.port.postMessage('auto-on');
+        microphoneButton.setAttribute('aria-pressed', 'true');
+        microphoneButton.setAttribute('aria-label', 'Mute microphone'); microphoneButton.title = 'Mute microphone';
+        system('Microphone on.');
+      } catch (e) { system('Microphone unavailable: ' + (e.message || e)); }
+    })();
+  } else void startConversation();
 });
 </script>
 </body>

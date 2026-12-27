@@ -102,3 +102,82 @@ def test_disabled_search_is_rejected_even_if_model_emits_tool_call(monkeypatch):
     brain = relay.GemmaBrain('http://example', '', web_search_enabled=False)
     assert list(brain.iter_pieces(b'pcm', said='[en] hello')) == ['Search is unavailable.']
     assert 'web search is disabled' in requests[1]['messages'][-1]['content']
+
+
+def test_natural_spoken_search_and_local_search_exclusions():
+    assert web_search.explicit_web_query('yeah search the internet for the framework right now') == 'the framework right now'
+    assert web_search.explicit_web_query('okay can you search for the framework') == 'the framework'
+    assert web_search.explicit_web_query('can you give me the famous name and the link')
+    assert not web_search.explicit_web_query('search for my notes about the framework')
+    assert not web_search.explicit_web_query('search my notes for the framework')
+
+
+def test_referential_search_uses_recent_user_context_only():
+    history = [
+        {'role': 'user', 'content': 'training AI models using eight gigabytes of VRAM'},
+        {'role': 'assistant', 'content': 'an invented framework should not be included'},
+        {'role': 'user', 'content': 'okay can you search for the framework'},
+        {'role': 'user', 'content': 'my email password is private'},
+    ]
+    query = web_search.contextual_web_query('the framework right now', history)
+    assert 'eight gigabytes of VRAM' in query
+    assert 'password' not in query and 'invented' not in query
+    assert web_search.contextual_web_query('Vancouver weather', history) == 'Vancouver weather'
+
+
+def test_natural_search_executes_and_followup_link_uses_context(monkeypatch):
+    found = [{'title': 'Framework', 'url': 'https://example.org/framework', 'snippet': 'Model training'}]
+    queries, shown = [], []
+    class Response:
+        def __enter__(self):
+            return iter([b'data: {"choices":[{"delta":{"content":"Here is a result."}}]}\n', b'data: [DONE]\n'])
+        def __exit__(self, *args): pass
+    monkeypatch.setattr(relay, 'search_web', lambda q, base: queries.append(q) or found)
+    monkeypatch.setattr(relay, 'pcm24_to_wav16', lambda pcm: b'wav')
+    monkeypatch.setattr(relay.urllib.request, 'urlopen', lambda *a, **k: Response())
+    history = [{'role': 'user', 'content': 'I want to train a model using eight gigabytes of VRAM'},
+               {'role': 'assistant', 'content': 'Let us look at frameworks.'}]
+    brain = relay.GemmaBrain('http://example', '')
+    list(brain.iter_pieces(b'pcm', said='[en] yeah search the internet for the framework right now', history=history, source_callback=shown.append))
+    list(brain.iter_pieces(b'pcm', said='[en] can you give me the famous name and the link', history=history, source_callback=shown.append))
+    assert len(queries) == 2 and 'eight gigabytes' in queries[0]
+    assert 'framework' in queries[1].lower()
+    assert shown == [found, found]
+
+
+def test_search_request_when_disabled_is_honest():
+    brain = relay.GemmaBrain('http://example', '', web_search_enabled=False)
+    assert list(brain.iter_pieces(b'pcm', said='[en] yeah search the internet for the framework')) == ['Sorry, web search is disabled.']
+
+
+def test_unfulfilled_search_promise_does_not_reach_user(monkeypatch):
+    class Response:
+        def __enter__(self):
+            return iter([b'data: {"choices":[{"delta":{"content":"I will search for that."}}]}\n', b'data: [DONE]\n'])
+        def __exit__(self, *args): pass
+    monkeypatch.setattr(relay, 'pcm24_to_wav16', lambda pcm: b'wav')
+    monkeypatch.setattr(relay.urllib.request, 'urlopen', lambda *a, **k: Response())
+    brain = relay.GemmaBrain('http://example', '')
+    assert list(brain.iter_pieces(b'pcm', said='[en] Please help me.')) == ["Sorry, I couldn't get web search results."]
+
+
+def test_search_promise_after_success_is_replaced_by_result_names(monkeypatch):
+    found = [{'title': 'Framework', 'url': 'https://example.org', 'snippet': 'A result'}]
+    class Response:
+        def __enter__(self):
+            return iter([b'data: {"choices":[{"delta":{"content":"I will search for that."}}]}\n', b'data: [DONE]\n'])
+        def __exit__(self, *args): pass
+    monkeypatch.setattr(relay, 'search_web', lambda *args: found)
+    monkeypatch.setattr(relay, 'pcm24_to_wav16', lambda pcm: b'wav')
+    monkeypatch.setattr(relay.urllib.request, 'urlopen', lambda *a, **k: Response())
+    assert list(relay.GemmaBrain('http://example', '').iter_pieces(b'pcm', said='[en] search the web for a framework')) == ['I found these results: Framework. The links are in the chat.']
+
+
+def test_unverified_claim_of_search_is_not_shown(monkeypatch):
+    class Response:
+        def __enter__(self):
+            return iter([b'data: {"choices":[{"delta":{"content":"I searched the web and found it."}}]}\n', b'data: [DONE]\n'])
+        def __exit__(self, *args): pass
+    monkeypatch.setattr(relay, 'pcm24_to_wav16', lambda pcm: b'wav')
+    monkeypatch.setattr(relay.urllib.request, 'urlopen', lambda *a, **k: Response())
+    assert list(relay.GemmaBrain('http://example', '').iter_pieces(b'pcm', said='[en] Please help me.')) == ["Sorry, I couldn't get web search results."]
