@@ -90,23 +90,21 @@ uses the computer's local timezone. Restart the relay after changing it.
 Set `ASR_LANGUAGE=en` in `.env` to recognize English, `ja` for Japanese,
 or `auto` to detect the spoken language. Your existing `.env` takes precedence;
 restart the relay after changing it. Auto detection can misidentify short or
-noisy speech, so use the language selector beside the conversation button to
+noisy speech, so use the language selector in the conversation controls to
 choose English or Japanese for the next turn. “Default” uses `.env`; “Auto”
 attempts detection. The selector does not alter the transcript or `.env`.
 The terminal reports the configured and detected language for each turn without
 logging the transcript. If SenseVoice fails, its error is printed there.
 
-Click **Start conversation** to enable the microphone; Aiko greets you and
-listens for speech. Pause for about 2.5 seconds to send a turn. Speaking during
-a reply stops its playback and starts a new turn. Click **Stop conversation**
-to release the microphone. The browser is asked to enable echo cancellation,
+After Aiko bows, the demo starts the conversation automatically, requests microphone permission, and greets you. If the browser blocks automatic audio, click **Enable microphone and sound** and grant permission. A **Mute microphone** control appears while she is listening. Pause for about 2.5 seconds to send a turn. Speaking during
+a reply stops its playback and starts a new turn. Click **Mute microphone** to release the microphone; use the enable control to resume. The browser is asked to enable echo cancellation,
 noise suppression and automatic gain control; actual support depends on your
 browser and audio device. Headphones can reduce false interruptions from speakers.
 The simple level-based speech detector can be affected by background noise.
 Reload the page after updating the app so the browser loads the new worklet.
-Turn on **Proactive** to let Aiko offer one short follow-up after 30 seconds of quiet. She waits until playback finishes, allows at most one follow-up until you speak again, and keeps at least 60 seconds between follow-ups. Speak to interrupt her. Proactive mode is off by default and works only during a conversation. If the camera is on, a current frame is also sent with each proactive follow-up; frames are not retained in conversation history.
+**Proactive** is on by default and lets Aiko offer one short follow-up after 30 seconds of quiet. She waits until playback finishes, allows at most one follow-up until you speak again, and keeps at least 60 seconds between follow-ups. Speak to interrupt her. You can turn it off with the **Proactive** button; it works only during a conversation. If the camera is on, a current frame is also sent with each proactive follow-up; frames are not retained in conversation history.
 
-Click **Turn camera on** during a conversation to show a local preview and attach one current camera frame to each spoken turn. Aiko uses the speech transcript with that frame; this is sampled vision, not continuous video. Click **Turn camera off** or stop the conversation to release the camera. Live frames are sent to the local model for that turn and are not retained in conversation history.
+Click **Turn camera on** during a conversation to show a local preview and attach one current camera frame to each spoken turn. Aiko uses the speech transcript with that frame; this is sampled vision, not continuous video. Click **Turn camera off** or mute the microphone to release the camera. Live frames are sent to the local model for that turn and are not retained in conversation history.
 
 Irodori supports delivery tags, but the relay sends plain English to avoid
 mispronunciations observed during testing. Japanese delivery tags are retained.

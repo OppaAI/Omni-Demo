@@ -35,8 +35,8 @@
     border: 1px solid #4a3670; border-radius: 8px; padding: 8px; }
   button { background: #2a1d45; color: #e8e3f0; border: 1px solid #4a3670;
     border-radius: 8px; padding: 10px 14px; cursor: pointer; }
-  button:active, #talk.listening { background: #6b1f4d; border-color: #b03a7c; }
-  #talk { flex: 1; user-select: none; touch-action: none; }
+  button:active, #microphone.listening { background: #6b1f4d; border-color: #b03a7c; }
+  #microphone { user-select: none; touch-action: none; }
   #live-camera-view { width: 120px; max-height: 90px; object-fit: cover; border-radius: 6px; }
   #live-camera-view[hidden] { display: none; }
   .snapshot { display: block; width: min(240px, 70vw); max-height: 180px;
@@ -60,9 +60,9 @@
   <div id="load">loading Aiko.vrm…</div>
   <div id="chat"></div>
   <div id="controls">
-    <button id="talk">Start conversation</button>
+    <button id="microphone" hidden>Mute microphone</button>
     <button id="live-camera" aria-pressed="false">Turn camera on</button>
-    <button id="proactive" aria-pressed="false" title="Let Aiko start a follow-up after a quiet pause">Proactive: off</button>
+    <button id="proactive" aria-pressed="true" title="Let Aiko start a follow-up after a quiet pause">Proactive: on</button>
     <video id="live-camera-view" autoplay playsinline muted hidden></video>
     <select id="speech-language" aria-label="Speech recognition language" title="Speech recognition language">
       <option value="default">Default</option>
@@ -247,7 +247,7 @@ loader.load('./Aiko.vrm', (gltf) => {
   vrm.scene.traverse((o) => { if (o.frustumCulled) o.frustumCulled = false; });
   vrm.scene.rotation.y = Math.PI;
   scene.add(vrm.scene);
-  $('load').textContent = 'Aiko ready — start a conversation';
+  $('load').textContent = 'Aiko is getting ready…';
   setTimeout(() => { bowT = 0; }, 1500);
 }, undefined, (e) => { $('load').textContent = 'VRM load failed: ' + e.message; });
 
@@ -283,7 +283,11 @@ function animate() {
   const dt = Math.min(0.05, (now - lastT) / 1000);
   lastT = now;
   t += dt;
-  if (bowT >= 0) bowT += dt;
+  if (bowT >= 0) {
+    const previousBowT = bowT;
+    bowT += dt;
+    if (previousBowT < BOW_DUR && bowT >= BOW_DUR) void startConversation();
+  }
   if (waveT >= 0) {
     waveT += dt;
     if (waveT >= WAVE_DURATION) waveT = -1;
@@ -360,7 +364,7 @@ const system = (t) => bubble('sys', '', t);
 
 const state = { ws: null, ctx: null, mic: null, worklet: null, analyser: null,
                 live: false, starting: false, turn: 0, source: null,
-                busy: false, proactive: false, proactiveArmed: true, quietSince: 0, lastProactive: 0 };
+                busy: false, proactive: true, proactiveArmed: true, quietSince: 0, lastProactive: 0 };
 let liveCameraStream = null;
 let cameraRequest = 0;
 function b64(bytes) {
@@ -460,7 +464,7 @@ async function micSetup() {
     }
   };
 }
-const talk = $('talk');
+const microphoneButton = $('microphone');
 const proactiveButton = $('proactive');
 proactiveButton.addEventListener('click', () => {
   state.proactive = !state.proactive;
@@ -498,7 +502,7 @@ function liveCameraFrame() {
 }
 liveCameraButton.addEventListener('click', async () => {
   if (liveCameraStream) { stopLiveCamera(); system('Camera off.'); return; }
-  if (!state.live) { system('Start a conversation before turning on the camera.'); return; }
+  if (!state.live) { system('The conversation needs to be active before turning on the camera.'); return; }
   const request = ++cameraRequest;
   try {
     const stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:'user'}, audio:false});
@@ -516,22 +520,42 @@ function stopConversation() {
   if (state.worklet) state.worklet.port.postMessage('auto-off');
   if (state.mic) { state.mic.getTracks().forEach(t => t.stop()); state.mic = null; }
   if (state.ws) { const ws = state.ws; state.ws = null; ws.close(); }
-  talk.textContent = 'Start conversation'; talk.classList.remove('listening');
+  microphoneButton.hidden = false;
+  microphoneButton.textContent = 'Enable microphone and sound';
+  microphoneButton.classList.remove('listening');
 }
-talk.addEventListener('click', async () => {
-  if (state.starting) return;
-  if (state.live) { stopConversation(); system('Microphone off.'); return; }
+async function startConversation() {
+  if (state.starting || state.live) return;
   state.starting = true;
   try {
-    ensureCtx(); await state.ctx.resume();
-    await micSetup(); await connect();
-    state.live = true; talk.textContent = 'Stop conversation'; talk.classList.add('listening');
+    ensureCtx();
+    // Some browsers defer resume indefinitely until a user gesture.
+    const resume = state.ctx.resume().then(() => null, error => error);
+    await micSetup();
+    if (state.ctx.state !== 'running') {
+      const resumeError = await Promise.race([resume, new Promise((_, reject) => setTimeout(
+        () => reject(new Error('Tap Enable microphone and sound to allow audio.')), 1500))]);
+      if (resumeError) throw resumeError;
+    }
+    await connect();
+    state.live = true;
+    microphoneButton.hidden = false; microphoneButton.textContent = 'Mute microphone';
+    microphoneButton.classList.add('listening');
+    $('load').textContent = 'Aiko is ready';
     system('Listening. Speak naturally; pause to send.');
     state.busy = true; state.proactiveArmed = true; state.turn++;
     state.ws.send(JSON.stringify({type: 'greeting', turn_id: state.turn}));
     state.worklet.port.postMessage('auto-on');
-  } catch (e) { stopConversation(); system("Couldn't start conversation: " + (e.message || e)); }
-  finally { state.starting = false; }
+  } catch (e) {
+    stopConversation();
+    $('load').textContent = 'Microphone or sound needs your permission';
+    system("Couldn't start conversation: " + (e.message || e));
+  } finally { state.starting = false; }
+}
+microphoneButton.addEventListener('click', () => {
+  if (state.starting) return;
+  if (state.live) { stopConversation(); system('Microphone off.'); }
+  else void startConversation();
 });
 </script>
 </body>
