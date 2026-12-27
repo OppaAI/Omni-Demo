@@ -104,7 +104,7 @@ The simple level-based speech detector can be affected by background noise.
 Reload the page after updating the app so the browser loads the new worklet.
 **Proactive** is on by default and lets Aiko offer one short follow-up after 30 seconds of quiet. She waits until playback finishes, allows at most one follow-up until you speak again, and keeps at least 60 seconds between follow-ups. Speak to interrupt her. You can turn it off with the **Proactive** button; it works only during a conversation. If the camera is on, a current frame is also sent with each proactive follow-up; frames are not retained in conversation history.
 
-Click **Turn camera on** during a conversation to show a local preview and attach one current camera frame to each spoken turn. Aiko uses the speech transcript with that frame; this is sampled vision, not continuous video. Click **Turn camera off** or mute the microphone to release the camera. Live frames are sent to the local model for that turn and are not retained in conversation history.
+Click **Turn camera on** during a conversation to attach one current camera frame to each spoken turn. The camera preview is hidden from the page, while the highlighted camera button shows when it is on. Aiko uses the speech transcript with that frame; this is sampled vision, not continuous video. Click **Turn camera off** or mute the microphone to release the camera. Live frames are sent to the local model for that turn and are not retained in conversation history.
 
 Irodori supports delivery tags, but the relay sends plain English to avoid
 mispronunciations observed during testing. Japanese delivery tags are retained.

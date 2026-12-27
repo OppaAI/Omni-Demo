@@ -45,8 +45,6 @@
   #controls button .off-mark { display: none; }
   #controls button[aria-pressed="false"] .off-mark { display: block; }
   #microphone { user-select: none; touch-action: none; }
-  #live-camera-view { margin: 0 14px; width: 120px; max-height: 90px; object-fit: cover; border-radius: 6px; }
-  #live-camera-view[hidden] { display: none; }
   .snapshot { display: block; width: min(240px, 70vw); max-height: 180px;
     margin-top: 6px; object-fit: cover; border-radius: 7px; }
 </style>
@@ -518,7 +516,7 @@ liveCameraButton.addEventListener('click', async () => {
   try {
     const stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:'user'}, audio:false});
     if (request !== cameraRequest || !state.live) { stream.getTracks().forEach(track => track.stop()); return; }
-    liveCameraStream = stream; liveCameraView.srcObject = stream; liveCameraView.hidden = false;
+    liveCameraStream = stream; liveCameraView.srcObject = stream;
     liveCameraButton.setAttribute('aria-pressed', 'true');
     liveCameraButton.setAttribute('aria-label', 'Turn camera off'); liveCameraButton.title = 'Turn camera off';
     stream.getVideoTracks()[0].addEventListener('ended', () => { if (liveCameraStream === stream) stopLiveCamera(); });
