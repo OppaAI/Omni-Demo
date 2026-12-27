@@ -297,3 +297,120 @@ def test_speech_language_can_be_selected_per_turn(monkeypatch):
     for selected in ('en', 'ja', 'auto', 'invalid'):
         asyncio.run(relay.page_turn(Connection(selected), {'ASR_LANGUAGE':'en'}, TTS(), Brain(), []))
     assert languages == ['en', 'ja', 'auto', 'en']
+
+
+def test_goodbye_wave_module_is_served():
+    from types import SimpleNamespace
+    response = relay.serve_static(None, SimpleNamespace(path='/goodbye-wave.mjs'), {})
+    assert response.status_code == 200
+    assert b'export function isGoodbye' in response.body
+    assert response.headers['Content-Type'].startswith('text/javascript')
+
+
+def test_spoken_camera_frame_uses_transcript_and_does_not_retain_image(monkeypatch):
+    import base64
+    requests = []
+
+    class Response:
+        def __enter__(self):
+            return iter([b'data: {"choices":[{"delta":{"content":"A cup."}}]}\n', b'data: [DONE]\n'])
+        def __exit__(self, *args):
+            pass
+
+    def urlopen(request, timeout):
+        requests.append(json.loads(request.data))
+        return Response()
+
+    monkeypatch.setattr(relay.urllib.request, 'urlopen', urlopen)
+    monkeypatch.setattr(relay, 'pcm24_to_wav16', lambda _: b'wav')
+    history = []
+    image = base64.b64encode(b'\xff\xd8test').decode()
+    brain = relay.GemmaBrain('http://example', '')
+    list(brain.iter_pieces(b'pcm', said='[en] What is this?', history=history, image_data=image))
+    content = requests[0]['messages'][-1]['content']
+    assert content[0]['type'] == 'image_url'
+    assert 'What is this?' in content[1]['text']
+    assert history[0]['content'] == 'What is this?'
+
+
+def test_live_frame_is_attached_to_spoken_turn(monkeypatch):
+    import base64
+    frames = [
+        {'type': 'audio_chunk', 'data': base64.b64encode(b'pcm').decode()},
+        {'type': 'end_turn', 'image': base64.b64encode(b'\xff\xd8test').decode()},
+    ]
+    class Connection:
+        def __init__(self): self.sent = []
+        async def recv(self): return json.dumps(frames.pop(0))
+        async def send(self, message): self.sent.append(json.loads(message))
+    class Brain:
+        def iter_pieces(self, pcm, **kwargs):
+            assert pcm == b'pcm'
+            assert kwargs['said'] == '[en] What is this?'
+            assert kwargs['image_data'] == base64.b64encode(b'\xff\xd8test').decode()
+            yield 'A cup.'
+    class TTS:
+        def speak(self, sentence): return b'wav'
+    monkeypatch.setattr(relay, 'transcribe', lambda *args: '[en] What is this?')
+    conn = Connection()
+    asyncio.run(relay.page_turn(conn, {}, TTS(), Brain(), []))
+    assert any(frame.get('text') == 'What is this?' for frame in conn.sent)
+
+
+def test_proactive_prompt_uses_current_frame_without_retaining_it(monkeypatch):
+    import base64
+    requests = []
+    class Response:
+        def __enter__(self):
+            return iter([b'data: {"choices":[{"delta":{"content":"How is it going?"}}]}\n', b'data: [DONE]\n'])
+        def __exit__(self, *args): pass
+    def urlopen(request, timeout):
+        requests.append(json.loads(request.data))
+        return Response()
+    monkeypatch.setattr(relay.urllib.request, 'urlopen', urlopen)
+    brain = relay.GemmaBrain('http://example', '')
+    history = []
+    image = base64.b64encode(b'\xff\xd8test').decode()
+    list(brain.iter_pieces(b'', said='[en]', history=history, image_data=image, proactive=True))
+    content = requests[0]['messages'][-1]['content']
+    assert content[0]['type'] == 'image_url'
+    assert 'quiet pause' in content[1]['text']
+    assert 'intentionally shared a camera snapshot' not in content[1]['text']
+    assert isinstance(history[0]['content'], str)
+    assert image not in json.dumps(history)
+
+
+def test_proactive_text_only_prompt_omits_audio_and_camera(monkeypatch):
+    requests = []
+    class Response:
+        def __enter__(self):
+            return iter([b'data: {"choices":[{"delta":{"content":"Hello."}}]}\n', b'data: [DONE]\n'])
+        def __exit__(self, *args): pass
+    def urlopen(request, timeout):
+        requests.append(json.loads(request.data))
+        return Response()
+    monkeypatch.setattr(relay.urllib.request, 'urlopen', urlopen)
+    list(relay.GemmaBrain('http://example', '').iter_pieces(b'', said='[en]', history=[], proactive=True))
+    content = requests[0]['messages'][-1]['content']
+    assert [part['type'] for part in content] == ['text']
+    assert 'No current camera frame' in content[0]['text']
+
+
+def test_proactive_turn_does_not_transcribe_or_store_memory(monkeypatch):
+    class Connection:
+        async def recv(self): return json.dumps({'type': 'proactive_turn', 'language': 'en'})
+        async def send(self, text): sent.append(json.loads(text))
+    class Brain:
+        memory = object()
+        def iter_pieces(self, pcm, **kwargs):
+            assert not pcm and kwargs['proactive'] is True
+            assert kwargs['image_data'] is None
+            yield 'How is it going?'
+    class Voice:
+        def speak(self, text): return b'wav'
+    def no_transcribe(*args): raise AssertionError('Unexpected transcription')
+    monkeypatch.setattr(relay, 'transcribe', no_transcribe)
+    sent = []
+    asyncio.run(relay.page_turn(Connection(), {}, Voice(), Brain(), []))
+    assert any(frame['type'] == 'audio' for frame in sent)
+    assert not any(frame['type'] == 'heard' for frame in sent)

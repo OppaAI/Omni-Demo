@@ -104,13 +104,9 @@ noise suppression and automatic gain control; actual support depends on your
 browser and audio device. Headphones can reduce false interruptions from speakers.
 The simple level-based speech detector can be affected by background noise.
 Reload the page after updating the app so the browser loads the new worklet.
-Use **Share snapshot** while a conversation is active to open the camera on
-request. Capture a still, review it, then choose **Send to Aiko**. The camera
-stream stops right after capture; the selected JPEG is sent to the local Gemma
-server and retained in the active conversation so she can refer back to it.
-The two newest snapshots stay in session memory; older images are dropped as
-new ones arrive. Nothing is written to disk or persistent memory, and ending
-the conversation clears them. Cancel closes the camera without sending anything.
+Turn on **Proactive** to let Aiko offer one short follow-up after 30 seconds of quiet. She waits until playback finishes, allows at most one follow-up until you speak again, and keeps at least 60 seconds between follow-ups. Speak to interrupt her. Proactive mode is off by default and works only during a conversation. If the camera is on, a current frame is also sent with each proactive follow-up; frames are not retained in conversation history.
+
+Click **Turn camera on** during a conversation to show a local preview and attach one current camera frame to each spoken turn. Aiko uses the speech transcript with that frame; this is sampled vision, not continuous video. Click **Turn camera off** or stop the conversation to release the camera. Live frames are sent to the local model for that turn and are not retained in conversation history.
 
 Irodori supports delivery tags, but the relay sends plain English to avoid
 mispronunciations observed during testing. Japanese delivery tags are retained.

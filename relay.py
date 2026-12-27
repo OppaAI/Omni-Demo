@@ -36,6 +36,7 @@ INDEX = ROOT / "index.html"
 VOICE_DIR = ROOT / "voices"
 MIC_WORKLET = ROOT / "mic-worklet.js"
 EMOTION_MODULE = ROOT / "emotion.mjs"
+GOODBYE_WAVE_MODULE = ROOT / "goodbye-wave.mjs"
 VRM_FILE = ROOT / "Aiko.vrm"
 BIN_DIR = ROOT / "bin"
 MODELS_DIR = ROOT / "models"
@@ -389,7 +390,8 @@ class GemmaBrain:
 
     def iter_pieces(self, pcm24: bytes, said: str | None = None,
                     history: list | None = None, save_memory: bool = True,
-                    source_callback=None, image_data: str | None = None):
+                    source_callback=None, image_data: str | None = None,
+                    proactive: bool = False):
         """Yield incremental reply text pieces (SSE from llama-server)."""
         if history is None:
             history = []
@@ -458,9 +460,16 @@ class GemmaBrain:
                     kb_ctx = self.knowledge.context_for(said_text)
                 except Exception:  # noqa: BLE001 - KB never blocks a turn
                     kb_ctx = ""
-        if image_data:
+        if proactive:
+            prompt = ("There has been a quiet pause. As Aiko, gently continue the conversation "
+                      "with one short, natural follow-up or observation. Do not pretend the user "
+                      "just spoke. Do not invent what you can see or infer sensitive traits. "
+                      + ("A current camera frame is attached; you may mention a visible detail if useful. "
+                         if image_data else "No current camera frame is available; do not claim to see the user. ")
+                      + "Avoid repetitive check-ins, lists, and markup." + lang_rule)
+        elif image_data:
             prompt = (web_context + kb_ctx + mem_ctx +
-                      "The user intentionally shared a camera snapshot and asks what you notice. "
+                      (f"The user said: {said_text!r}. A current camera frame is attached; answer the user’s request. " if audio_b64 else "The user intentionally shared a camera snapshot and asks what you notice. ") +
                       "Describe visible details without guessing identity, health, or other sensitive traits. "
                       "Reply as Aiko in character: short, spoken-style, 2-4 sentences, no lists or markup. "
                       "Choose each sentence's delivery tag yourself from its meaning and your genuine mood; "
@@ -510,6 +519,8 @@ class GemmaBrain:
                 {"type":"image_url", "image_url":{"url":"data:image/jpeg;base64," + image_data}},
                 {"type":"text", "text":prompt},
             ]
+        elif proactive:
+            content = [{"type":"text", "text":prompt}]
         else:
             content = [
                 {"type":"input_audio", "input_audio":{"data":audio_b64, "format":"wav"}},
@@ -698,7 +709,9 @@ class GemmaBrain:
                               else "Sorry, could you say that again?")
         # Keep recent text turns and at most two user-approved snapshots in
         # this live session's RAM history. Snapshot bytes never reach disk.
-        if image_data:
+        if proactive:
+            history_content = "[A quiet pause; Aiko continued the conversation.]"
+        elif image_data and not pcm24:
             history_content = [
                 {"type":"image_url", "image_url":{"url":"data:image/jpeg;base64," + image_data}},
                 {"type":"text", "text":said_text},
@@ -863,6 +876,8 @@ async def page_turn(conn, config, tts, brain, history) -> None:
     capped = False
     selected_language = None
     image_data = None
+    live_image = False
+    proactive = False
     while True:
         frame = json.loads(await conn.recv())
         ftype = frame.get("type")
@@ -882,6 +897,22 @@ async def page_turn(conn, config, tts, brain, history) -> None:
                 await conn.send(json.dumps({"type":"status", "status":"Please send a JPEG snapshot under 2 MB."}))
                 return
             image_data = data
+            break
+        if ftype == "proactive_turn":
+            proactive = True
+            candidate = frame.get("language")
+            selected_language = candidate if candidate in {"en", "ja"} else None
+            data = frame.get("image")
+            if data is not None:
+                try:
+                    if not isinstance(data, str) or len(data) > 2_800_000:
+                        raise ValueError("invalid image")
+                    decoded = base64.b64decode(data, validate=True)
+                    if not decoded.startswith(b"\xff\xd8") or len(decoded) > 2_000_000:
+                        raise ValueError("invalid JPEG")
+                    image_data = data
+                except (ValueError, base64.binascii.Error):
+                    await conn.send(json.dumps({"type": "status", "status": "Camera frame could not be read."}))
             break
         if ftype == "greeting":
             greeting = next_greeting()
@@ -910,9 +941,21 @@ async def page_turn(conn, config, tts, brain, history) -> None:
                 continue
             buf.extend(chunk)
         elif ftype == "end_turn":
+            data = frame.get("image")
+            if data is not None:
+                try:
+                    if not isinstance(data, str) or len(data) > 2_800_000:
+                        raise ValueError("invalid image")
+                    decoded = base64.b64decode(data, validate=True)
+                    if not decoded.startswith(b"\xff\xd8") or len(decoded) > 2_000_000:
+                        raise ValueError("invalid JPEG")
+                    image_data = data
+                    live_image = True
+                except (ValueError, base64.binascii.Error):
+                    await conn.send(json.dumps({"type": "status", "status": "Camera frame could not be read."}))
             break
     print(f"turn: received {len(buf)} PCM bytes ({len(buf)/2/24000:.2f}s)", flush=True)
-    if not buf and not image_data:
+    if not buf and not image_data and not proactive:
         await conn.send(json.dumps({"type": "transcript_done", "text":
                                     "I didn't receive any audio. Please try again."}))
         return
@@ -920,7 +963,9 @@ async def page_turn(conn, config, tts, brain, history) -> None:
     # Transcribe once with SenseVoice: show the user's words in their bubble
     # and pass the same transcript to the brain (language rule + tools).
     language = selected_language or config.get("ASR_LANGUAGE", "auto").strip().lower()
-    if image_data:
+    if proactive:
+        said = "[ja]" if language == "ja" else "[en]"
+    elif image_data and not live_image:
         said = "[ja] 写真を共有しました。何が見えるか教えてください。" if language == "ja" else "[en] The user shared a camera snapshot and asks what you notice."
         await conn.send(json.dumps({"type":"heard", "text":"Shared a camera snapshot"}))
     else:
@@ -942,7 +987,7 @@ async def page_turn(conn, config, tts, brain, history) -> None:
                 loop.call_soon_threadsafe(piece_q.put_nowait, ("sources", sources))
             for piece in brain.iter_pieces(bytes(buf), said=said, history=history,
                                            save_memory=False, source_callback=on_sources,
-                                           image_data=image_data):
+                                           image_data=image_data, **({"proactive": True} if proactive else {})):
                 loop.call_soon_threadsafe(piece_q.put_nowait, ("piece", piece))
         except Exception as exc:  # noqa: BLE001
             import traceback; traceback.print_exc()
@@ -1001,7 +1046,7 @@ async def page_turn(conn, config, tts, brain, history) -> None:
     else:
         print(f"turn: reply {len(full)} chars, {full[:60]!r}", flush=True)
     await conn.send(json.dumps({"type": "transcript_done", "text": full_display}))
-    if getattr(brain, "memory", None) is not None and not image_data and not mentions_email(said):
+    if getattr(brain, "memory", None) is not None and not proactive and not image_data and not mentions_email(said):
         brain._save_q.put((said, full))
 
 
@@ -1047,7 +1092,7 @@ async def realtime_handler(conn, config, tts, brain):
         async for raw in conn:
             frame = json.loads(raw)
             kind = frame.get("type")
-            if kind in ("start_turn", "greeting", "image_turn"):
+            if kind in ("start_turn", "greeting", "image_turn", "proactive_turn"):
                 if task and not task.done():
                     task.cancel()
                     try:
@@ -1056,7 +1101,7 @@ async def realtime_handler(conn, config, tts, brain):
                         pass
                 turn = TurnConnection(conn, frame.get("turn_id"))
                 task = asyncio.create_task(run_turn(turn))
-                if kind in ("greeting", "image_turn"):
+                if kind in ("greeting", "image_turn", "proactive_turn"):
                     await turn.frames.put(raw)
             elif kind in ("audio_chunk", "end_turn") and turn:
                 if frame.get("turn_id") == turn.turn_id:
@@ -1089,6 +1134,9 @@ def serve_static(connection: ServerConnection, request, config: dict):
         content_type = "text/javascript; charset=utf-8"
     elif path == "/emotion.mjs":
         body = EMOTION_MODULE.read_bytes()
+        content_type = "text/javascript; charset=utf-8"
+    elif path == "/goodbye-wave.mjs":
+        body = GOODBYE_WAVE_MODULE.read_bytes()
         content_type = "text/javascript; charset=utf-8"
     elif path == "/Aiko.vrm":
         return Response(http.HTTPStatus.OK, "OK",
