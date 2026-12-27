@@ -21,9 +21,11 @@ export function goodbyeWave(time) {
   return {
     weight,
     bones: {
-      leftUpperArm: { x: 0.10 * weight, y: 0, z: -2.08 * weight },
-      leftLowerArm: { x: 0, y: 0, z: (0.75 + 0.20 * wag) * weight },
-      leftHand: { x: 0, y: 0, z: 0.32 * wag * weight },
+      // Fold the elbow so the hand rises beside the face, rather than
+      // lifting the entire arm above the camera framing.
+      leftUpperArm: { x: 0, y: 0, z: -0.93 * weight },
+      leftLowerArm: { x: 0, y: 0, z: -2.43 * weight },
+      leftHand: { x: -1.1 * weight, y: 0, z: (0.43 + 0.18 * wag) * weight },
     },
   };
 }

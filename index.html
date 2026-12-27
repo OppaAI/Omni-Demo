@@ -35,9 +35,17 @@
     border: 1px solid #4a3670; border-radius: 8px; padding: 8px; }
   button { background: #2a1d45; color: #e8e3f0; border: 1px solid #4a3670;
     border-radius: 8px; padding: 10px 14px; cursor: pointer; }
-  button:active, #microphone.listening { background: #6b1f4d; border-color: #b03a7c; }
+  #controls button { width: 42px; height: 42px; padding: 9px; flex: 0 0 42px;
+    display: inline-grid; place-items: center; }
+  #controls button[hidden] { display: none; }
+  #controls button svg { width: 22px; height: 22px; fill: none; stroke: currentColor;
+    stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  #controls button[aria-pressed="true"] { background: #6b1f4d; border-color: #b03a7c; }
+  #controls button:focus-visible, #speech-language:focus-visible { outline: 2px solid #e8b8f0; outline-offset: 2px; }
+  #controls button .off-mark { display: none; }
+  #controls button[aria-pressed="false"] .off-mark { display: block; }
   #microphone { user-select: none; touch-action: none; }
-  #live-camera-view { width: 120px; max-height: 90px; object-fit: cover; border-radius: 6px; }
+  #live-camera-view { margin: 0 14px; width: 120px; max-height: 90px; object-fit: cover; border-radius: 6px; }
   #live-camera-view[hidden] { display: none; }
   .snapshot { display: block; width: min(240px, 70vw); max-height: 180px;
     margin-top: 6px; object-fit: cover; border-radius: 7px; }
@@ -59,11 +67,17 @@
   <div id="status">Not connected</div>
   <div id="load">loading Aiko.vrm…</div>
   <div id="chat"></div>
+  <video id="live-camera-view" autoplay playsinline muted hidden></video>
   <div id="controls">
-    <button id="microphone" hidden>Mute microphone</button>
-    <button id="live-camera" aria-pressed="false">Turn camera on</button>
-    <button id="proactive" aria-pressed="true" title="Let Aiko start a follow-up after a quiet pause">Proactive: on</button>
-    <video id="live-camera-view" autoplay playsinline muted hidden></video>
+    <button id="microphone" type="button" hidden aria-pressed="false" aria-label="Enable microphone and sound" title="Enable microphone and sound">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4M8 22h8"/><path class="off-mark" d="M3 3l18 18"/></svg>
+    </button>
+    <button id="live-camera" type="button" aria-pressed="false" aria-label="Turn camera on" title="Turn camera on">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="13" height="12" rx="2"/><path d="m16 10 5-3v10l-5-3"/><path class="off-mark" d="M3 3l18 18"/></svg>
+    </button>
+    <button id="proactive" type="button" aria-pressed="true" aria-label="Turn proactive conversation off" title="Proactive conversation on — click to turn off">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z"/><path d="m12 7 .7 1.8L14.5 9.5l-1.8.7L12 12l-.7-1.8-1.8-.7 1.8-.7z"/><path class="off-mark" d="M3 3l18 18"/></svg>
+    </button>
     <select id="speech-language" aria-label="Speech recognition language" title="Speech recognition language">
       <option value="default">Default</option>
       <option value="auto">Auto</option>
@@ -168,7 +182,6 @@ function computeVitality() {
 const BOW_DUR = 1.6;
 let bowT = -1;
 let waveT = -1;
-const restingFov = camera.fov;
 function bowPose() {
   const out = {};
   if (bowT < 0 || bowT > BOW_DUR) return out;
@@ -291,10 +304,6 @@ function animate() {
   if (waveT >= 0) {
     waveT += dt;
     if (waveT >= WAVE_DURATION) waveT = -1;
-  }
-  const targetFov = restingFov + 5.5 * goodbyeWave(waveT).weight;
-  if (Math.abs(camera.fov - targetFov) > 0.001) {
-    camera.fov = targetFov; camera.updateProjectionMatrix();
   }
   if (vrm) {
     computeVitality();
@@ -469,8 +478,9 @@ const proactiveButton = $('proactive');
 proactiveButton.addEventListener('click', () => {
   state.proactive = !state.proactive;
   state.quietSince = Date.now();
-  proactiveButton.textContent = `Proactive: ${state.proactive ? 'on' : 'off'}`;
   proactiveButton.setAttribute('aria-pressed', String(state.proactive));
+  proactiveButton.setAttribute('aria-label', `Turn proactive conversation ${state.proactive ? 'off' : 'on'}`);
+  proactiveButton.title = `Proactive conversation ${state.proactive ? 'on — click to turn off' : 'off — click to turn on'}`;
 });
 // One follow-up per user turn, with both a quiet period and a cooldown.
 setInterval(() => {
@@ -489,7 +499,8 @@ function stopLiveCamera() {
   cameraRequest++;
   if (liveCameraStream) liveCameraStream.getTracks().forEach(track => track.stop());
   liveCameraStream = null; liveCameraView.srcObject = null; liveCameraView.hidden = true;
-  liveCameraButton.textContent = 'Turn camera on'; liveCameraButton.setAttribute('aria-pressed', 'false');
+  liveCameraButton.setAttribute('aria-pressed', 'false');
+  liveCameraButton.setAttribute('aria-label', 'Turn camera on'); liveCameraButton.title = 'Turn camera on';
 }
 function liveCameraFrame() {
   if (!liveCameraStream || !liveCameraView.videoWidth || !liveCameraView.videoHeight) return null;
@@ -508,7 +519,8 @@ liveCameraButton.addEventListener('click', async () => {
     const stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:'user'}, audio:false});
     if (request !== cameraRequest || !state.live) { stream.getTracks().forEach(track => track.stop()); return; }
     liveCameraStream = stream; liveCameraView.srcObject = stream; liveCameraView.hidden = false;
-    liveCameraButton.textContent = 'Turn camera off'; liveCameraButton.setAttribute('aria-pressed', 'true');
+    liveCameraButton.setAttribute('aria-pressed', 'true');
+    liveCameraButton.setAttribute('aria-label', 'Turn camera off'); liveCameraButton.title = 'Turn camera off';
     stream.getVideoTracks()[0].addEventListener('ended', () => { if (liveCameraStream === stream) stopLiveCamera(); });
     await liveCameraView.play();
     system('Camera on. A frame is shared with spoken turns and proactive follow-ups.');
@@ -521,8 +533,9 @@ function stopConversation() {
   if (state.mic) { state.mic.getTracks().forEach(t => t.stop()); state.mic = null; }
   if (state.ws) { const ws = state.ws; state.ws = null; ws.close(); }
   microphoneButton.hidden = false;
-  microphoneButton.textContent = 'Enable microphone and sound';
-  microphoneButton.classList.remove('listening');
+  microphoneButton.setAttribute('aria-pressed', 'false');
+  microphoneButton.setAttribute('aria-label', 'Enable microphone and sound');
+  microphoneButton.title = 'Enable microphone and sound';
 }
 async function startConversation() {
   if (state.starting || state.live) return;
@@ -534,13 +547,13 @@ async function startConversation() {
     await micSetup();
     if (state.ctx.state !== 'running') {
       const resumeError = await Promise.race([resume, new Promise((_, reject) => setTimeout(
-        () => reject(new Error('Tap Enable microphone and sound to allow audio.')), 1500))]);
+        () => reject(new Error('Tap the microphone icon to enable sound.')), 1500))]);
       if (resumeError) throw resumeError;
     }
     await connect();
     state.live = true;
-    microphoneButton.hidden = false; microphoneButton.textContent = 'Mute microphone';
-    microphoneButton.classList.add('listening');
+    microphoneButton.hidden = false; microphoneButton.setAttribute('aria-pressed', 'true');
+    microphoneButton.setAttribute('aria-label', 'Mute microphone'); microphoneButton.title = 'Mute microphone';
     $('load').textContent = 'Aiko is ready';
     system('Listening. Speak naturally; pause to send.');
     state.busy = true; state.proactiveArmed = true; state.turn++;
