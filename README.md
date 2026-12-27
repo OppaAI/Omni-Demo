@@ -109,7 +109,7 @@ Type in **Message Aiko** and press Enter or Send to chat without speech recognit
 Click **Turn camera on** during a conversation to attach one current camera frame to each spoken turn. The camera preview is hidden from the page, while the highlighted camera button shows when it is on. Aiko uses the speech transcript with that frame; this is sampled vision, not continuous video. Click **Turn camera off** to release the camera. Live frames are sent to the local model for that turn and are not retained in conversation history.
 
 Irodori supports delivery tags, but the relay sends plain English to avoid
-mispronunciations observed during testing. Japanese delivery tags are retained except for `<slow>` tags, which are removed to keep Aiko’s voice consistent.
+mispronunciations observed during testing. Japanese square-bracket emotion tags are retained, but angle-bracket tags are removed to keep Aiko’s voice consistent.
 
 The voice profile is built from a reference recording at `models/aiko.wav`
 (<=120 s; a trimmed copy is used if longer). To use a different recording:

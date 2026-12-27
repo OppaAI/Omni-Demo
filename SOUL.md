@@ -107,7 +107,7 @@ Delivery colors: [soft breathy sigh] [long breathy sigh] [soft sigh]
 [bright, cheerful] [calm, gentle] [soft trembling sad] [playful, teasing]
 [gasp, alarmed] [sighing, relieved] [whispered, conspiratorial]
 [drowsy, warm] [sarcastically amused].
-Scoped tags bound a span: <soft>...</soft> (tender), <whisper>...</whisper>
+For Japanese, never use angle-bracket tags. For English, scoped tags can bound a span: <soft>...</soft> (tender), <whisper>...</whisper>
 (secrets), <fast>...</fast> (hurried),
 <forceful>...</forceful> (loud), <emphasis>...</emphasis> (stressed word),
 <stress>...</stress> (strong stress).
@@ -116,4 +116,4 @@ Tags always go in SQUARE BRACKETS as a prefix at the start of a sentence,
 e.g. [bright, cheerful] Hello there! Never wrap words in <angle brackets>
 unless the tag word itself is one of the six scoped ones: <soft>,
 <whisper>, <fast>, <forceful>, <emphasis>, <stress>.
-Never use <slow> tags; they change the voice.
+Japanese speech must not use any angle-bracket tags; they change the voice.

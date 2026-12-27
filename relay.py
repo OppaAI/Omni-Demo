@@ -784,18 +784,24 @@ class IrodoriTTS:
     def speak(self, text: str) -> bytes:
         """Text -> WAV bytes (48kHz) via Irodori-TTS server."""
         spoken = sanitize(text)
-        # Slow tags can change the Japanese voice; keep the enclosed words.
-        spoken = re.sub(r"</?\s*slow\s*>", "", spoken, flags=re.IGNORECASE)
+        # Japanese angle-bracket delivery tags can change the voice. Keep the
+        # enclosed words and any square-bracket emotion directions.
+        japanese = bool(re.search(r"[\u3040-\u30ff\u3400-\u9fff]", spoken))
+        if japanese:
+            spoken = re.sub(r"</?\s*[A-Za-z][\w:.-]*(?:\s+[^<>]*?)?\s*/?>", "", spoken)
+        else:
+            spoken = re.sub(r"</?\s*slow\s*>", "", spoken, flags=re.IGNORECASE)
         # The leading face emoji is removed by sanitize; its separator is not
         # part of the words to speak, in either Japanese or English.
         spoken = re.sub(r"^\s*[:;]\s*", "", spoken)
         # A dangling emoji or delivery tag isn't a sentence to synthesize.
         # In particular, never replace an empty fragment with a greeting.
-        if not any(ch.isalnum() for ch in display_reply(spoken)):
+        words = re.sub(r"</?\s*[A-Za-z][\w:.-]*(?:\s+[^<>]*?)?\s*/?>", "", display_reply(spoken))
+        if not any(ch.isalnum() for ch in words):
             return b""
         # English tests showed that delivery markup can be spoken incorrectly.
         # Preserve the expressive Japanese path, but send plain English text.
-        if not re.search(r"[\u3040-\u30ff]", spoken):
+        if not japanese:
             spoken = re.sub(r"^\s*[:;]\s*", "", display_reply(spoken))
         payload = json.dumps({
             "model": "Irodori-TTS-v5-Small",
@@ -813,6 +819,8 @@ class IrodoriTTS:
 def display_reply(text: str) -> str:
     """Remove voice directions while keeping the words shown in chat."""
     text = re.sub(r"\[[^\]]{1,80}\]", "", text or "")
+    if re.search(r"[\u3040-\u30ff\u3400-\u9fff]", text):
+        text = re.sub(r"</?\s*[A-Za-z][\w:.-]*(?:\s+[^<>]*?)?\s*/?>", "", text)
     text = re.sub(r"</?(?:soft|whisper|slow|fast|forceful|emphasis|stress)>",
                   "", text, flags=re.IGNORECASE)
     return re.sub(r"\s{2,}", " ", text).strip()

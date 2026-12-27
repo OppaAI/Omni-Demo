@@ -524,4 +524,22 @@ def test_irodori_removes_slow_tags_without_changing_japanese_voice(monkeypatch):
     voice = relay.IrodoriTTS('http://example', 'aiko')
     voice.speak('[calm, gentle] <SLOW>こんにちは</slow>、<soft>元気ですか？</soft>')
     assert payloads[0]['voice'] == 'aiko'
-    assert payloads[0]['input'] == '[calm, gentle] こんにちは、<soft>元気ですか？</soft>'
+    assert payloads[0]['input'] == '[calm, gentle] こんにちは、元気ですか？'
+
+
+def test_japanese_speech_removes_all_angle_tags_and_preserves_words(monkeypatch):
+    payloads = []
+    class Response:
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def read(self): return b'wav'
+    def urlopen(request, timeout):
+        payloads.append(json.loads(request.data))
+        return Response()
+    monkeypatch.setattr(relay.urllib.request, 'urlopen', urlopen)
+    voice = relay.IrodoriTTS('http://example', 'aiko')
+    voice.speak('[calm, gentle] <fast><emphasis>大丈夫</emphasis></fast>、<custom style="x">元気？</custom>')
+    assert payloads[0]['input'] == '[calm, gentle] 大丈夫、元気？'
+    assert payloads[0]['voice'] == 'aiko'
+    assert voice.speak('<custom></custom>') == b''
+    assert relay.display_reply('<custom>大丈夫</custom>') == '大丈夫'
