@@ -301,6 +301,12 @@ uses a generic visitor profile instead of your personal `USER.md`. Stop the
 demo and run `./launch.sh` to return to your normal setup. Example questions:
 “Where do visitors park?”, “When is check-out?”, and “Where are meeting rooms?”
 Try asking about an unknown policy too: Aiko should say she doesn't know.
+Each scenario has multiple fictional Markdown guides covering common questions,
+where to request help, and details the guide does not provide. For example,
+ask the hotel about room types or amenities, manufacturing about deliveries or
+safety questions, and facilities about meeting rooms or maintenance requests.
+Aiko can explain these guides but cannot make bookings, issue access, send
+messages, dispatch staff, or check live status in these demos.
 
 These are local prototypes, not production-ready deployments: authentication,
 access control, data isolation, operational integrations and evaluation are

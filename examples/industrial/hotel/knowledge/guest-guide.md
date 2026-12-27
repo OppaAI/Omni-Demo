@@ -15,3 +15,9 @@ Breakfast is served in the ground-floor dining room from 7:00 AM to 10:00 AM. As
 
 # Wi-Fi
 Guests can obtain the current Wi-Fi details from the front desk. No password is stored in this guide.
+
+# Kinds of rooms and room types
+The fictional Cedar Bay Hotel has three room types: Standard Queen (one queen bed), Twin (two single beds), and Family Suite (one queen bed and a sofa bed). Ask the front desk about current availability, rates, and accessibility options.
+
+# Guest amenities
+The hotel offers guest Wi-Fi, breakfast in the ground-floor dining room, a small fitness room, and a guest laundry room. Ask the front desk for fitness room and laundry hours; they are not specified in this guide.

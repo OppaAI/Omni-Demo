@@ -67,3 +67,40 @@ def test_demo_config_handles_spaces_and_apostrophes(tmp_path, monkeypatch):
     monkeypatch.setenv('AIKO_CONFIG', str(config))
     env = relay.load_env()
     assert env['KNOWLEDGE_DIR'] == str(root / 'examples/industrial/hotel/knowledge')
+
+
+def test_hotel_room_and_amenity_questions_find_specific_answers():
+    from embeddings import Embedder
+    guide = ROOT / 'examples' / 'industrial' / 'hotel' / 'knowledge'
+    kb = KnowledgeBase(guide, embedder=Embedder(url=''))
+    try:
+        for query, expected in [
+            ('what kinds of rooms do you have', 'family suite'),
+            ("okay what's your amenities", 'fitness room'),
+        ]:
+            assert expected in ' '.join(str(hit) for hit in kb.search(query)).lower()
+    finally:
+        kb.db.close()
+
+
+def test_detailed_guides_retrieve_common_questions():
+    from embeddings import Embedder
+    cases = {
+        'hotel': [('what are your amenities', 'fitness room'),
+                  ('what kinds of rooms do you have', 'family suite'),
+                  ('what time is breakfast', '7:00')],
+        'manufacturing': [('where do visitors park', 'main entrance'),
+                          ('where do delivery drivers go', 'shipping desk'),
+                          ('who handles equipment safety', 'supervisor')],
+        'facilities': [('where are meeting rooms', 'floors two and three'),
+                       ('how do I book a meeting room', 'facilities desk'),
+                       ('how do I report a maintenance problem', 'facilities desk')],
+    }
+    for scenario, queries in cases.items():
+        kb = KnowledgeBase(ROOT / 'examples' / 'industrial' / scenario / 'knowledge',
+                           embedder=Embedder(url=''))
+        try:
+            for query, expected in queries:
+                assert expected in ' '.join(str(hit) for hit in kb.search(query)).lower(), (scenario, query)
+        finally:
+            kb.db.close()
