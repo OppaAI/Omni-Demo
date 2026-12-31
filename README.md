@@ -1,12 +1,12 @@
 # Omni Demo — Aiko, local voice companion (no cloud APIs)
 
-Browser mic → relay → **Gemma 4 12B uncensored** (llama.cpp, audio in, tools)
+Browser mic → relay → **OmniRice E4B** (OmniRice.cpp, local text and vision, tools)
 → **Irodori TTS** her voice → browser.
 Speech input is transcribed locally with **SenseVoice** so every turn shows
 what you said next to Aiko's reply.
 
 ```
-Browser mic --(WS /ws)--> relay.py --(HTTP input_audio)--> Gemma 4 12B :18061 (llama-server)
+Browser mic --(WS /ws)--> relay.py --(persistent local worker)--> OmniRice.cpp (OmniRice E4B)
                              ├─ SenseVoice (local ASR) -> user transcript bubble + language/tool routing
                              ├─ memory.py (memory.db: SQLite FTS5/graph) + knowledge.py (knowledge.db: Obsidian Markdown)
                              ├─ embeddings.py --> Voyage 4 Nano :18062 (llama-server, 2048-dim)
@@ -124,10 +124,16 @@ REF_WAV=/path/to/recording.wav ./setup.sh
 ./launch.sh       # starts brain + embeddings + TTS + relay, prints http://localhost:8092
 ```
 
-By default `launch.sh` starts the local native Gemma brain on `:18061`.
-To use the Docker llama.cpp GPU server instead, start it first and set
-`GEMMA_EXTERNAL=1` in `.env` (the relay and memory extraction then use
-`GEMMA_URL` / `MEMORY_EXTRACT_URL`, currently `http://127.0.0.1:18061`):
+By default `launch.sh` runs the OmniRice E4B bundle through OmniRice.cpp. The
+bundle belongs at `model/omnirice-0.1-e4b-i1-q4_k_m.gguf`; that directory is
+Git-ignored. `OMNIRICE_BIN` can point to the built runtime executable, while
+`OMNIRICE_DEVICE=CUDA0` selects a GPU and `OMNIRICE_GPU_LAYERS` sets partial
+offload when no single GPU is selected. Without either setting, inference runs
+on CPU. The runtime needs compatible llama.cpp libraries as described in the
+[OmniRice.cpp build instructions](../OmniRice.cpp/README.md).
+
+To use the previous llama.cpp HTTP backend instead, set `GEMMA_BACKEND=llama-server`
+in `.env`; the normal local server and Docker examples below still apply:
 
 ```bash
 docker run -d --name omni-gemma --gpus "device=1" \

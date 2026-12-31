@@ -8,6 +8,7 @@ Config comes from ./.env (see README.md).
 from __future__ import annotations
 
 import argparse
+import atexit
 import asyncio
 import base64
 import json
@@ -342,6 +343,55 @@ def clock_answer(value: str, kind: str, japanese: bool = False) -> str:
     return "😊: " + " ".join(parts)
 
 
+class OmniRiceWorker:
+    """Persistent local worker backed by the standalone OmniRice.cpp runtime."""
+
+    def __init__(self, executable: str, bundle: str, device: str = "",
+                 gpu_layers: int = 0, ctx_size: int = 8192, threads: int = 4):
+        self.command = [executable, "--worker", "-m", bundle,
+                        "-ngl", str(gpu_layers), "-c", str(ctx_size),
+                        "-t", str(threads)]
+        if device:
+            self.command.extend(["--device", device])
+        self.process = None
+        self.lock = threading.Lock()
+
+    def start(self) -> None:
+        if self.process is not None and self.process.poll() is None:
+            return
+        self.process = subprocess.Popen(
+            self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            text=True, bufsize=1)
+        atexit.register(self.close)
+        response = self.request({"op": "health"})
+        if response.get("status") != "ok":
+            raise RuntimeError(f"OmniRice worker failed to start: {response}")
+
+    def request(self, body: dict) -> dict:
+        with self.lock:
+            if self.process is None or self.process.poll() is not None:
+                raise RuntimeError("OmniRice worker is not running")
+            assert self.process.stdin is not None and self.process.stdout is not None
+            self.process.stdin.write(json.dumps(body, ensure_ascii=False) + "\n")
+            self.process.stdin.flush()
+            line = self.process.stdout.readline()
+            if not line:
+                raise RuntimeError("OmniRice worker exited without a response")
+            result = json.loads(line)
+            if "error" in result:
+                raise RuntimeError(f"OmniRice inference failed: {result['error']}")
+            return result
+
+    def chat(self, body: dict) -> dict:
+        body = {key: value for key, value in body.items()
+                if key not in ("stream", "chat_template_kwargs", "model")}
+        return self.request(body)
+
+    def close(self) -> None:
+        if self.process is not None and self.process.poll() is None:
+            self.process.terminate()
+
+
 class GemmaBrain:
     """Gemma 4 12B brain: mic audio -> llama-server /v1/chat/completions.
 
@@ -353,12 +403,13 @@ class GemmaBrain:
     def __init__(self, base: str, system: str, memory=None,
                  extractor=None, knowledge=None, timezone_name="",
                  search_url="http://127.0.0.1:8888", web_search_enabled=True,
-                 email_bridge=None):
+                 email_bridge=None, worker=None):
         self.email_bridge = email_bridge
         self.timezone_name = timezone_name
         self.search_url = search_url
         self.web_search_enabled = web_search_enabled
         self.base = base.rstrip("/")
+        self.worker = worker
         self.system = system
         self.memory = memory
         self.extractor = extractor
@@ -384,6 +435,9 @@ class GemmaBrain:
                 self.extractor.submit(episodic_id, said, final_text)
 
     def init(self) -> None:
+        if self.worker is not None:
+            self.worker.start()
+            return
         with urllib.request.urlopen(f"{self.base}/health", timeout=15) as resp:
             if resp.status != 200:
                 raise RuntimeError(f"gemma server not healthy: {resp.status}")
@@ -569,7 +623,7 @@ class GemmaBrain:
                 headers={"Content-Type": "application/json"})
             pieces = []
             tool_calls = {}
-            non_streaming = not json.loads(body.decode())["stream"]
+            non_streaming = self.worker is not None or not json.loads(body.decode())["stream"]
             if not non_streaming:
                 try:
                     resp = urllib.request.urlopen(req, timeout=180)
@@ -578,14 +632,17 @@ class GemmaBrain:
                         raise
                     non_streaming = True
             if non_streaming:
-                fallback_body = json.dumps({
-                    **json.loads(body.decode()), "stream": False,
-                }).encode()
-                req = urllib.request.Request(
-                    f"{self.base}/v1/chat/completions", data=fallback_body,
-                    headers={"Content-Type": "application/json"})
-                with urllib.request.urlopen(req, timeout=180) as resp:
-                    result = json.load(resp)
+                if self.worker is not None:
+                    result = self.worker.chat(json.loads(body.decode()))
+                else:
+                    fallback_body = json.dumps({
+                        **json.loads(body.decode()), "stream": False,
+                    }).encode()
+                    req = urllib.request.Request(
+                        f"{self.base}/v1/chat/completions", data=fallback_body,
+                        headers={"Content-Type": "application/json"})
+                    with urllib.request.urlopen(req, timeout=180) as resp:
+                        result = json.load(resp)
                 message = result.get("choices", [{}])[0].get("message", {})
                 if message.get("content"):
                     pieces.append(str(message["content"]))
@@ -748,8 +805,11 @@ class GemmaBrain:
             retry_req = urllib.request.Request(
                 f"{self.base}/v1/chat/completions", data=retry_body,
                 headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(retry_req, timeout=180) as resp:
-                retry = json.load(resp)
+            if self.worker is not None:
+                retry = self.worker.chat(json.loads(retry_body.decode()))
+            else:
+                with urllib.request.urlopen(retry_req, timeout=180) as resp:
+                    retry = json.load(resp)
             final_text = (retry.get("choices", [{}])[0].get("message", {})
                           .get("content") or "").strip()
             if not display_reply(final_text):
@@ -1350,6 +1410,14 @@ async def main(host: str, port: int, config: dict) -> None:
         search_url=config.get("SEARXNG_URL", "http://127.0.0.1:8888"),
         web_search_enabled=config.get("WEB_SEARCH_ENABLED", "1").lower() not in ("0", "false", "no", "off"),
         email_bridge=email_bridge,
+        worker=(OmniRiceWorker(
+            config.get("OMNIRICE_BIN", str(Path.home() / "OmniRice.cpp/build-native/omnirice")),
+            config.get("OMNIRICE_BUNDLE", str(ROOT / "model/omnirice-0.1-e4b-i1-q4_k_m.gguf")),
+            device=config.get("OMNIRICE_DEVICE", ""),
+            gpu_layers=int(config.get("OMNIRICE_GPU_LAYERS", "0")),
+            ctx_size=int(config.get("OMNIRICE_CTX_SIZE", "8192")),
+            threads=int(config.get("OMNIRICE_THREADS", "4")))
+            if config.get("GEMMA_BACKEND", "omnirice").lower() == "omnirice" else None),
     )
     await asyncio.to_thread(brain.init)
     print(f"brain ready ({type(brain).__name__})", flush=True)
@@ -1375,6 +1443,7 @@ if __name__ == "__main__":
     cfg.setdefault("IRODORI_URL", "http://127.0.0.1:18089")
     cfg.setdefault("IRODORI_VOICE", "aiko")
     cfg.setdefault("GEMMA_URL", "http://127.0.0.1:18061")
+    cfg.setdefault("GEMMA_BACKEND", "omnirice")
     cfg.setdefault("INSTRUCTIONS", "You are a friendly voice assistant.")
     cfg["SYSTEM"] = load_system_prompt(cfg)
     profile = load_user_profile(cfg)

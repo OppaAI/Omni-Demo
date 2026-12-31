@@ -18,6 +18,9 @@ LLAMA_SERVER="${LLAMA_SERVER:-$BIN/llama/llama-server}"
 LLAMA_DEVICE="${LLAMA_DEVICE:-CUDA1}"
 SPEECH_DEVICE="${SPEECH_DEVICE:-Vulkan1}"
 GEMMA_DIR="${GEMMA_DIR:-$MODELS/gemma-4-12b-uncensored}"
+GEMMA_BACKEND="${GEMMA_BACKEND:-omnirice}"
+OMNIRICE_BIN="${OMNIRICE_BIN:-$HOME/OmniRice.cpp/build-native/omnirice}"
+OMNIRICE_BUNDLE="${OMNIRICE_BUNDLE:-$ROOT/model/omnirice-0.1-e4b-i1-q4_k_m.gguf}"
 EMBED_DIR="$MODELS/voyage-4-nano"
 IRODORI_DIR="$MODELS/irodori"
 PORT="${PORT:-8092}"
@@ -47,15 +50,16 @@ wait_health() {  # url, name, optional child pid and log path
     exit 1
 }
 
-GEMMA_EXTERNAL="${GEMMA_EXTERNAL:-0}"
-GEMMA_HEALTH_URL="${GEMMA_URL:-http://127.0.0.1:18061}/health"
-if [ "$GEMMA_EXTERNAL" = "1" ]; then
-    if [ "$GEMMA_URL" = "http://127.0.0.1:8010" ] && ! curl -fs -m 2 "$GEMMA_URL/health" >/dev/null 2>&1; then
-        echo "starting whole-model stage-06 server (:8010)..."
-        (cd "$HOME/llm-playground" && "$HOME/llm-playground/.venv/bin/python" stage-06-gemma-irodori/serve.py --full-gpu --direct --bundle models/gemma4-irodori/omnirice-0.1-e4b-i1-q4_k_m.gguf --host 127.0.0.1 --port 8010 > /tmp/aiva-whole.log 2>&1 &)
+if [ "$GEMMA_BACKEND" = "omnirice" ]; then
+    if [ ! -x "$OMNIRICE_BIN" ]; then
+        echo "OmniRice runtime not found or not executable: $OMNIRICE_BIN" >&2
+        exit 1
     fi
-    echo "using external Gemma brain ($GEMMA_URL)..."
-    wait_health "$GEMMA_HEALTH_URL" gemma
+    if [ ! -f "$OMNIRICE_BUNDLE" ]; then
+        echo "OmniRice model bundle not found: $OMNIRICE_BUNDLE" >&2
+        exit 1
+    fi
+    echo "using OmniRice.cpp with $OMNIRICE_BUNDLE..."
 else
     echo "starting Gemma 4 12B uncensored brain (:18061)..."
     "$LLAMA_SERVER" \

@@ -7,6 +7,7 @@ logs/
 *.wav
 voices/
 models/
+model/
 bin/
 build/
 fbank_lfr_cmvn_feature*.json
