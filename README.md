@@ -218,13 +218,13 @@ Memory lifecycle (single-user, local):
   keeping one canonical row, link graph and embedding.
 - **Reminders** — open prospective items due within 24h (or overdue) are
   surfaced in the prompt context even when no memory matches the query.
-- **Reflect (fact hygiene)** — same-Gemma background maintenance finds
+- **Reflect (fact hygiene)** — background LLM maintenance finds
   semantically similar fact pairs and merges duplicates or supersedes
   contradictions using reversible `superseded` rows; a fact change then
   refreshes the observation profile. Disable with `MEMORY_REFLECT=0`.
-- **Observations (profile synthesis)** — Hindsight-style background
-  profile: when semantic facts change, maintenance asks the same local
-  Gemma for a short observation list grounded only in those facts and
+- **Observations (profile synthesis)** — background profile synthesis:
+  when semantic facts change, maintenance asks the configured local
+  extraction model for a short observation list grounded only in those facts and
   replaces stale observations. Disable with `MEMORY_OBSERVATIONS=0`.
 - **Maintenance** — the relay runs `consolidate` + stale-embedding repair
   + `forget()` + reflect + observation synthesis at startup and every
@@ -245,7 +245,8 @@ reranker uses `RERANK_URL=http://127.0.0.1:18063` and
 Enable memory with `MEMORY_ENABLED=1`, move it with `MEMORY_DB=path` in `.env`.
 Tests: `python3 -m pytest tests/`.
 
-Background LLM extraction reuses the **same local Gemma 4 12B server**:
+Background LLM extraction uses the endpoint configured by
+`MEMORY_EXTRACT_URL` (disabled by default in the local setup):
 
 ```bash
 MEMORY_EXTRACT_URL=http://127.0.0.1:18061
@@ -356,10 +357,10 @@ the company/visitor document archive. They are separate stores, but both can con
 not access control or tenant isolation. Think of the KB as the curated "second brain" /
 front-desk handbook rather than a second copy of her memories.
 
-- Every turn automatically injects the top matching excerpts into her
-  prompt, and Gemma can also call the `search_knowledge` tool for company,
-  visitor, hours, or policy questions. She is told to answer only from the
-  results and say when the knowledge doesn't cover something.
+- Every turn automatically injects the top matching excerpts into the
+  prompt. OmniRice can also call the `search_knowledge` tool for company,
+  visitor, hours, or policy questions and is instructed to answer from the
+  retrieved material.
 - Add or edit notes while running — the index notices file changes and
   reloads automatically (no restart needed).
 - Try retrieval from the CLI:
@@ -367,18 +368,33 @@ front-desk handbook rather than a second copy of her memories.
 - Disable with `KNOWLEDGE_ENABLED=0`, move the index with
   `KNOWLEDGE_DB=path` in `.env`.
 
-## TTS backend note
+## Speech synthesis
 
+`launch.sh` starts the local Irodori-TTS service by default. Set
+`IRODORI_URL` and `IRODORI_VOICE` in `.env` to use another compatible service
+or voice profile.
 
-## Credits / thanks
+## Credits and licenses
 
-- **Google DeepMind** — Gemma 4 models (weights under the Gemma Terms of Use).
-- **Aratako** — [Irodori-TTS](https://github.com/Aratako/Irodori-TTS) (MIT code; see model cards for weight terms) and the Semantic-DACVAE codec.
-- **nyosegawa** — [speech.cpp](https://github.com/nyosegawa/speech.cpp) (MIT), the C++/ggml Irodori runtime used here.
-- **ggml-org** — [llama.cpp](https://github.com/ggml-org/llama.cpp) brain and embedding runtime.
-- **MongoDB / Voyage AI** — Voyage 4 Nano embedding model (Apache-2.0).
-- **lovemefan** — [SenseVoice.cpp](https://github.com/lovemefan/SenseVoice.cpp) and the GGUF conversions used for local ASR (SenseVoice model by FunAudioLLM/Alibaba).
-- **asg017** — [sqlite-vec](https://github.com/asg017/sqlite-vec) vector search extension (MIT/Apache-2.0).
+- **OppaAI** — Omni Demo, the OmniRice.cpp runtime, and OmniRice model
+  packaging and integration.
+- **Google DeepMind** — Gemma 4, the base model used by OmniRice. Gemma 4 is
+  released under Apache License 2.0.
+- **ggml-org** — [llama.cpp](https://github.com/ggml-org/llama.cpp), used for
+  model inference, embeddings, and reranking.
+- **Aratako** — [Irodori-TTS](https://github.com/Aratako/Irodori-TTS) and the
+  Semantic-DACVAE codec; see their model cards for weight licenses.
+- **nyosegawa** — [speech.cpp](https://github.com/nyosegawa/speech.cpp), the
+  C++/ggml runtime used for Irodori-TTS.
+- **MongoDB and Voyage AI** — the Voyage 4 Nano embedding model.
+- **lovemefan** — [SenseVoice.cpp](https://github.com/lovemefan/SenseVoice.cpp)
+  and its GGUF conversions; the underlying SenseVoice model is by
+  FunAudioLLM/Alibaba.
+- **asg017** — [sqlite-vec](https://github.com/asg017/sqlite-vec), the SQLite
+  vector-search extension.
 
-This relay code is released under the Apache License 2.0 (see `LICENSE`).
-Model weights are **not** in this repo and remain under their own terms.
+The application code in this repository is licensed under Apache License 2.0;
+see [LICENSE](LICENSE). Model weights and other third-party assets retain
+their respective licenses. See the
+[OmniRice model card](https://huggingface.co/OppaAI/OmniRice-0.1-E4B-GGUF)
+for model provenance and weight licensing.
