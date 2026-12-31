@@ -62,11 +62,6 @@ WS_PATH = "/ws"
 MIC_RATE = 24000       # mic-worklet posts 24 kHz mono
 THINKER_RATE = 16000   # thinker audio frontend is 16 kHz
 
-SENSEVOICE_BIN = os.getenv(
-    "SENSEVOICE_BIN", str(BIN_DIR / "sense-voice-main"))
-SENSEVOICE_MODEL = os.getenv(
-    "SENSEVOICE_MODEL",
-    str(MODELS_DIR / "sensevoice" / "sense-voice-small-q8_0.gguf"))
 
 # --------------------------------------------------------------------------
 # config
@@ -364,8 +359,9 @@ class OmniRiceWorker:
             text=True, bufsize=1)
         atexit.register(self.close)
         response = self.request({"op": "health"})
-        if response.get("status") != "ok":
-            raise RuntimeError(f"OmniRice worker failed to start: {response}")
+        if (response.get("status") != "ok" or response.get("sensevoice") != "ok"
+                or response.get("irodori") != "ok"):
+            raise RuntimeError(f"OmniRice worker needs Gemma, SenseVoice, and Irodori enabled: {response}")
 
     def request(self, body: dict) -> dict:
         with self.lock:
@@ -386,6 +382,15 @@ class OmniRiceWorker:
         body = {key: value for key, value in body.items()
                 if key not in ("stream", "chat_template_kwargs", "model")}
         return self.request(body)
+
+    def transcribe(self, wav16: bytes, language: str = "auto") -> str:
+        response = self.request({"op": "asr", "audio": base64.b64encode(wav16).decode(),
+                                 "language": language})
+        return response.get("raw", "")
+
+    def speak(self, text: str, voice: str = "aiko") -> bytes:
+        response = self.request({"op": "tts", "text": text, "voice": voice})
+        return base64.b64decode(response.get("audio", ""), validate=True)
 
     def close(self) -> None:
         if self.process is not None and self.process.poll() is None:
@@ -451,7 +456,7 @@ class GemmaBrain:
             history = []
         # ASR is also used to identify explicit clock questions.
         if said is None:
-            said = transcribe(pcm24)
+            said = transcribe(pcm24, worker=self.worker)
         _lang_tag = "Japanese" if said.startswith("[ja]") else "English"
         lang_rule = f" Reply in {_lang_tag}."
         said_text = said_display(said)
@@ -861,49 +866,26 @@ class GemmaBrain:
 
 
 class IrodoriTTS:
-    """Irodori-TTS v5 server (OpenAI-compatible /v1/audio/speech).
+    """Irodori-TTS embedded in the OmniRice worker."""
 
-    Voice from a registered reference file (voices/<name>.wav on the
-    server, e.g. 'aiko'). Returns WAV bytes.
-    """
-
-    def __init__(self, base_url: str, voice: str):
-        self.base_url = base_url
+    def __init__(self, worker: OmniRiceWorker, voice: str):
+        self.worker = worker
         self.voice = voice
 
     def speak(self, text: str) -> bytes:
-        """Text -> WAV bytes (48kHz) via Irodori-TTS server."""
         spoken = sanitize(text)
-        # Japanese angle-bracket delivery tags can change the voice. Keep the
-        # enclosed words and any square-bracket emotion directions.
         japanese = bool(re.search(r"[\u3040-\u30ff\u3400-\u9fff]", spoken))
         if japanese:
             spoken = re.sub(r"</?\s*[A-Za-z][^<>]*?>", "", spoken)
         else:
             spoken = re.sub(r"</?\s*slow\s*>", "", spoken, flags=re.IGNORECASE)
-        # The leading face emoji is removed by sanitize; its separator is not
-        # part of the words to speak, in either Japanese or English.
         spoken = re.sub(r"^\s*[:;]\s*", "", spoken)
-        # A dangling emoji or delivery tag isn't a sentence to synthesize.
-        # In particular, never replace an empty fragment with a greeting.
         words = re.sub(r"</?\s*[A-Za-z][^<>]*?>", "", display_reply(spoken))
         if not any(ch.isalnum() for ch in words):
             return b""
-        # English tests showed that delivery markup can be spoken incorrectly.
-        # Preserve the expressive Japanese path, but send plain English text.
         if not japanese:
             spoken = re.sub(r"^\s*[:;]\s*", "", display_reply(spoken))
-        payload = json.dumps({
-            "model": "Irodori-TTS-v5-Small",
-            "input": spoken,
-            "voice": self.voice,
-            "response_format": "wav",
-        }).encode()
-        req = urllib.request.Request(
-            f"{self.base_url}/v1/audio/speech", data=payload,
-            headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=300) as resp:
-            return resp.read()
+        return self.worker.speak(spoken, self.voice)
 
 
 def display_reply(text: str) -> str:
@@ -921,48 +903,28 @@ def said_display(said: str) -> str:
     return re.sub(r"^\[[a-z]{2}\]\s*", "", (said or "").strip()).strip()
 
 
-def transcribe(pcm24: bytes, language: str = "auto") -> str:
-    """User's speech -> '[lang] text' via the local SenseVoice binary.
-    Best-effort (empty = skip).
-    """
+def transcribe(pcm24: bytes, language: str = "auto", worker=None) -> str:
+    """User speech -> '[lang] text' through SenseVoice loaded by OmniRice."""
     try:
-        wav16 = pcm24_to_wav16(pcm24)
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-            tmp.write(wav16)
-            path = tmp.name
-        # cwd must be OUTSIDE the repo: sense-voice drops its fbank
-        # feature dump (fbank_lfr_cmvn_feature.json) into cwd.
-        import os as _os
-        _wd = _os.path.expanduser("~/.cache/aiko-asr")
-        _os.makedirs(_wd, exist_ok=True)
-        try:
-            result = subprocess.run(
-                    [SENSEVOICE_BIN, "-m", SENSEVOICE_MODEL, "-l", language, path],
-                    capture_output=True, timeout=120, cwd=_wd)
-            if result.returncode:
-                detail = result.stderr.decode("utf-8", "replace").strip()[-400:]
-                raise RuntimeError(f"SenseVoice exited {result.returncode}: {detail}")
-            out = result.stdout.decode("utf-8", "replace")
-        finally:
-            os.unlink(path)
+        if worker is None or not pcm24:
+            return ""
+        out = worker.transcribe(pcm24_to_wav16(pcm24), language)
         texts = []
         detected = None
         for line in out.splitlines():
-            s = line.strip()
-            if s and "] " in s:
-                seg = s.split("] ", 1)[1].strip()
-                # Preserve SenseVoice's language token before stripping metadata.
-                match = re.search(r"<\|(en|ja|zh|yue|ko)\|>", seg, re.I)
+            value = line.strip()
+            if value and "] " in value:
+                segment = value.split("] ", 1)[1].strip()
+                match = re.search(r"<\|(en|ja|zh|yue|ko)\|>", segment, re.I)
                 if match and detected is None:
                     detected = match.group(1).lower()
-                seg = re.sub(r"<\|[^|>]*\|>", " ", seg)
-                seg = re.sub(r"\s{2,}", " ", seg).strip()
-                if seg:
-                    texts.append(seg)
+                segment = re.sub(r"<\|[^|>]*\|>", " ", segment)
+                segment = re.sub(r"\s{2,}", " ", segment).strip()
+                if segment:
+                    texts.append(segment)
         text = " ".join(texts).strip()
         if not text:
             return ""
-        # Cheap language tag from script: kana => Japanese, CJK => Chinese.
         if language != "auto":
             lang = language
         elif detected:
@@ -1345,8 +1307,14 @@ def start_memory_maintenance(memory, config: dict, extractor=None,
 
 
 async def main(host: str, port: int, config: dict) -> None:
-    tts = IrodoriTTS(config.get("IRODORI_URL", "http://127.0.0.1:18089"),
-                     config.get("IRODORI_VOICE", "aiko"))
+    worker = OmniRiceWorker(
+        config.get("OMNIRICE_BIN", str(Path.home() / "OmniRice.cpp/build-native/omnirice")),
+        config.get("OMNIRICE_BUNDLE", str(ROOT / "model/omnirice-0.1-e4b-i1-q4_k_m.gguf")),
+        device=config.get("OMNIRICE_DEVICE", ""),
+        gpu_layers=int(config.get("OMNIRICE_GPU_LAYERS", "0")),
+        ctx_size=int(config.get("OMNIRICE_CTX_SIZE", "8192")),
+        threads=int(config.get("OMNIRICE_THREADS", "4")))
+    tts = IrodoriTTS(worker, config.get("IRODORI_VOICE", "aiko"))
     memory = None
     extractor = None
     rerank_hook = None
@@ -1410,14 +1378,7 @@ async def main(host: str, port: int, config: dict) -> None:
         search_url=config.get("SEARXNG_URL", "http://127.0.0.1:8888"),
         web_search_enabled=config.get("WEB_SEARCH_ENABLED", "1").lower() not in ("0", "false", "no", "off"),
         email_bridge=email_bridge,
-        worker=(OmniRiceWorker(
-            config.get("OMNIRICE_BIN", str(Path.home() / "OmniRice.cpp/build-native/omnirice")),
-            config.get("OMNIRICE_BUNDLE", str(ROOT / "model/omnirice-0.1-e4b-i1-q4_k_m.gguf")),
-            device=config.get("OMNIRICE_DEVICE", ""),
-            gpu_layers=int(config.get("OMNIRICE_GPU_LAYERS", "0")),
-            ctx_size=int(config.get("OMNIRICE_CTX_SIZE", "8192")),
-            threads=int(config.get("OMNIRICE_THREADS", "4")))
-            if config.get("GEMMA_BACKEND", "omnirice").lower() == "omnirice" else None),
+        worker=worker,
     )
     await asyncio.to_thread(brain.init)
     print(f"brain ready ({type(brain).__name__})", flush=True)
@@ -1440,10 +1401,8 @@ if __name__ == "__main__":
     cfg = load_env()
     cfg.setdefault("SOUL_FILE", str(pathlib.Path(__file__).resolve().parent / "SOUL.md"))
     cfg.setdefault("USER_NAME", "Oppa")
-    cfg.setdefault("IRODORI_URL", "http://127.0.0.1:18089")
     cfg.setdefault("IRODORI_VOICE", "aiko")
     cfg.setdefault("GEMMA_URL", "http://127.0.0.1:18061")
-    cfg.setdefault("GEMMA_BACKEND", "omnirice")
     cfg.setdefault("INSTRUCTIONS", "You are a friendly voice assistant.")
     cfg["SYSTEM"] = load_system_prompt(cfg)
     profile = load_user_profile(cfg)

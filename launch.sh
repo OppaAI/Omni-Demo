@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# launch.sh — start brain (Gemma 4 12B :18061) + embeddings (Voyage :18062)
-# + her voice (Irodori :18089) + relay (:8092).
+# launch.sh — start OmniRice, embeddings, optional reranking, and relay.
 # Everything lives under this repo's models/ and bin/ (see setup.sh).
 # Ctrl-C stops everything it started.
 set -euo pipefail
@@ -15,14 +14,11 @@ set -a; [ -f "$CONFIG_FILE" ] && . "$CONFIG_FILE"; set +a
 MODELS="${MODELS:-$ROOT/models}"
 BIN="${BIN:-$ROOT/bin}"
 LLAMA_SERVER="${LLAMA_SERVER:-$BIN/llama/llama-server}"
-LLAMA_DEVICE="${LLAMA_DEVICE:-CUDA1}"
-SPEECH_DEVICE="${SPEECH_DEVICE:-Vulkan1}"
-GEMMA_DIR="${GEMMA_DIR:-$MODELS/gemma-4-12b-uncensored}"
-GEMMA_BACKEND="${GEMMA_BACKEND:-omnirice}"
+LLAMA_DEVICE="${LLAMA_DEVICE:-Vulkan1}"
 OMNIRICE_BIN="${OMNIRICE_BIN:-$HOME/OmniRice.cpp/build-native/omnirice}"
+OMNIRICE_DEVICE="${OMNIRICE_DEVICE:-CUDA0}"
 OMNIRICE_BUNDLE="${OMNIRICE_BUNDLE:-$ROOT/model/omnirice-0.1-e4b-i1-q4_k_m.gguf}"
 EMBED_DIR="$MODELS/voyage-4-nano"
-IRODORI_DIR="$MODELS/irodori"
 PORT="${PORT:-8092}"
 
 PIDS=()
@@ -50,27 +46,15 @@ wait_health() {  # url, name, optional child pid and log path
     exit 1
 }
 
-if [ "$GEMMA_BACKEND" = "omnirice" ]; then
-    if [ ! -x "$OMNIRICE_BIN" ]; then
-        echo "OmniRice runtime not found or not executable: $OMNIRICE_BIN" >&2
-        exit 1
-    fi
-    if [ ! -f "$OMNIRICE_BUNDLE" ]; then
-        echo "OmniRice model bundle not found: $OMNIRICE_BUNDLE" >&2
-        exit 1
-    fi
-    echo "using OmniRice.cpp with $OMNIRICE_BUNDLE..."
-else
-    echo "starting Gemma 4 12B uncensored brain (:18061)..."
-    "$LLAMA_SERVER" \
-        -m "$GEMMA_DIR/gemma-4-12B-it-uncensored-Q4_K_M.gguf" \
-        --mmproj "$GEMMA_DIR/mmproj-BF16.gguf" \
-        -ngl 99 -c 8192 --flash-attn on --jinja \
-        --cache-type-k q8_0 --cache-type-v q8_0 \
-        --port 18061 --host 127.0.0.1 > /tmp/omni-gemma.log 2>&1 &
-    PIDS+=($!)
-    wait_health "http://127.0.0.1:18061/health" gemma "${PIDS[-1]}" /tmp/omni-gemma.log
+if [ ! -x "$OMNIRICE_BIN" ]; then
+    echo "OmniRice runtime not found or not executable: $OMNIRICE_BIN" >&2
+    exit 1
 fi
+if [ ! -f "$OMNIRICE_BUNDLE" ]; then
+    echo "OmniRice model bundle not found: $OMNIRICE_BUNDLE" >&2
+    exit 1
+fi
+echo "using OmniRice.cpp on $OMNIRICE_DEVICE with bundled Gemma, SenseVoice, and Irodori: $OMNIRICE_BUNDLE"
 
 echo "starting embeddings (Voyage 4 Nano :18062)..."
 "$LLAMA_SERVER" \
@@ -92,20 +76,6 @@ if [ -f "$RERANKER_DIR/qwen3-reranker-0.6b-q8_0.gguf" ]; then
         --port 18063 --host 127.0.0.1 > /tmp/omni-rerank.log 2>&1 &
     PIDS+=($!)
     wait_health "http://127.0.0.1:18063/health" reranker "${PIDS[-1]}" /tmp/omni-rerank.log
-fi
-
-if [ "${IRODORI_URL:-http://127.0.0.1:18089}" = "http://127.0.0.1:18089" ]; then
-  echo "starting her voice (Irodori v5 :18089)..."
-  LD_LIBRARY_PATH="$BIN${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-      "$BIN/speech" serve \
-      "$IRODORI_DIR/Irodori-TTS-1.3B-v5-Q8_0.gguf" \
-      --add-voice aiko="$IRODORI_DIR/aiko.voice.gguf" \
-      --device "$SPEECH_DEVICE" \
-      --port 18089 --host 127.0.0.1 > /tmp/omni-tts.log 2>&1 &
-  PIDS+=($!)
-  wait_health "http://127.0.0.1:18089/health" "Irodori TTS" "${PIDS[-1]}" /tmp/omni-tts.log
-else
-  echo "using external voice ($IRODORI_URL)..."
 fi
 
 echo "starting relay (http://localhost:$PORT)..."

@@ -9,11 +9,11 @@ web search.
 
 ```text
 Browser ── WebSocket ──> Python relay
-                           ├── SenseVoice: local speech recognition
-                           ├── OmniRice.cpp worker: local Gemma 4 E4B text and vision inference
+                           ├── OmniRice.cpp worker: Gemma 4 E4B text and vision
+                           │                      SenseVoice recognition
+                           │                      Irodori-TTS speech synthesis
                            ├── Tools, conversation memory, and knowledge retrieval
-                           ├── Voyage embeddings and optional reranking
-                           └── Irodori-TTS: local speech synthesis
+                           └── Voyage embeddings and optional reranking
 Browser <── transcript, reply text, and audio ──┘
 ```
 
@@ -27,8 +27,8 @@ requests.
 
 - `relay.py` — WebSocket and static-file server, request routing, tool
   execution, and model integration.
-- `launch.sh` — starts the model worker, embedding and reranking services,
-  speech synthesis, and the relay. Press Ctrl-C to stop them.
+- `launch.sh` — starts the OmniRice worker, embedding and reranking services,
+  and the relay. Press Ctrl-C to stop them.
 - `setup.sh` — installs Python dependencies and downloads auxiliary models
   and binaries used by the demo.
 - `model/` — local OmniRice E4B bundle; Git-ignored.
@@ -46,7 +46,7 @@ requests.
 
 ## Installation
 
-Prerequisites: Python 3.12, CMake, a C++ toolchain, `ffmpeg`, and `curl`.
+Prerequisites: Python 3.12, CMake, a C++ toolchain, and `curl`.
 `setup.sh` installs Python and system dependencies supported by the local
 distribution.
 
@@ -68,22 +68,22 @@ The `model/` directory is excluded from Git. The worker executable defaults to
 another build. The runtime requires shared libraries built from a compatible
 llama.cpp revision. See the [OmniRice.cpp build guide](../OmniRice.cpp/README.md).
 
-`setup.sh` also provisions these local auxiliary assets:
+`setup.sh` provisions these auxiliary assets:
 
 ```
 models/voyage-4-nano/voyage-4-nano-Q8_0.gguf
 models/qwen3-reranker/qwen3-reranker-0.6b-q8_0.gguf
-models/irodori/Irodori-TTS-1.3B-v5-Q8_0.gguf
-models/irodori/aiko.voice.gguf
-models/sensevoice/sense-voice-small-q8_0.gguf
 bin/llama/llama-server
-bin/speech (+ libspeech.so)
-bin/sense-voice-main
+bin/libspeech.so.4 (in-process Irodori runtime)
 ```
 
+The OmniRice bundle supplies Gemma 4, its vision projector, SenseVoice,
+Irodori-TTS, and Aiko's reference voice. The demo does not download or load
+separate ASR/TTS model files. Build OmniRice.cpp with the speech.cpp runtime
+and SenseVoice.cpp source dependencies enabled as described in its build guide.
+
 The `llama-server` binary is used by the embedding and reranking services.
-Set `GEMMA_BACKEND=llama-server` only to use the optional legacy Gemma 4 12B
-HTTP backend. OmniRice.cpp is the default assistant backend.
+Gemma inference, transcription, and speech synthesis run through OmniRice.cpp.
 
 Set `AIKO_TIMEZONE=America/Vancouver` in `.env` to use Vancouver's local time
 for date and time questions, including daylight saving time. If unset, Aiko
@@ -96,7 +96,7 @@ noisy speech, so use the language selector in the conversation controls to
 choose English or Japanese for the next turn. “Default” uses `.env`; “Auto”
 attempts detection. The selector does not alter the transcript or `.env`.
 The terminal reports the configured and detected language for each turn without
-logging the transcript. If SenseVoice fails, its error is printed there.
+logging the transcript. SenseVoice runs in the persistent OmniRice worker.
 
 After Aiko bows, the demo starts the conversation automatically, requests microphone permission, and greets you. If the browser blocks automatic audio, click the microphone icon (**Enable microphone and sound**) and grant permission. A microphone control appears while she is listening. Pause for about 2.5 seconds to send a turn. Speaking during
 a reply stops its playback and starts a new turn. Click the microphone icon to mute voice input; click it again to resume. The browser is asked to enable echo cancellation,
@@ -113,12 +113,6 @@ Click **Turn camera on** during a conversation to attach one current camera fram
 Irodori supports delivery tags, but the relay sends plain English to avoid
 mispronunciations observed during testing. Japanese square-bracket emotion tags are retained, but angle-bracket tags are removed to keep Aiko’s voice consistent.
 
-The voice profile is built from a reference recording at `models/aiko.wav`
-(<=120 s; a trimmed copy is used if longer). To use a different recording:
-
-```bash
-REF_WAV=/path/to/recording.wav ./setup.sh
-```
 
 ## Run
 
@@ -129,49 +123,15 @@ REF_WAV=/path/to/recording.wav ./setup.sh
 By default `launch.sh` runs the OmniRice E4B bundle through OmniRice.cpp. The
 bundle belongs at `model/omnirice-0.1-e4b-i1-q4_k_m.gguf`; that directory is
 Git-ignored. `OMNIRICE_BIN` can point to the built runtime executable, while
-`OMNIRICE_DEVICE=CUDA0` selects a GPU and `OMNIRICE_GPU_LAYERS` sets partial
-offload when no single GPU is selected. Without either setting, inference runs
-on CPU. The runtime needs compatible llama.cpp libraries as described in the
+`OMNIRICE_DEVICE` defaults to `CUDA0`, placing Gemma and SenseVoice on the
+first GPU. Irodori selects the last GPU exposed by speech.cpp, which assigns
+it to the second 3060 when both cards are visible. The runtime needs CUDA
+libraries built from the compatible llama.cpp revision as described in the
 [OmniRice.cpp build instructions](../OmniRice.cpp/README.md).
 
-To use the previous llama.cpp HTTP backend instead, set `GEMMA_BACKEND=llama-server`
-in `.env`; the normal local server and Docker examples below still apply:
-
-```bash
-docker run -d --name omni-gemma --gpus "device=1" \
-  --env CUDA_VISIBLE_DEVICES=0 -p 127.0.0.1:18061:8080 \
-  -v "$PWD/models:/models:ro" --restart unless-stopped \
-  ghcr.io/ggml-org/llama.cpp:server-cuda \
-  -m /models/gemma-4-12b-uncensored/gemma-4-12B-it-uncensored-Q4_K_M.gguf \
-  --mmproj /models/gemma-4-12b-uncensored/mmproj-BF16.gguf \
-  -a gemma-4-12B-it-uncensored -ngl 99 -c 8192 --flash-attn on --jinja \
-  --cache-type-k q8_0 --cache-type-v q8_0 --port 8080 --host 0.0.0.0
-```
-
-Manual:
-
-```bash
-# 1. brain
-./bin/llama/llama-server \
-  -m models/gemma-4-12b-uncensored/gemma-4-12B-it-uncensored-Q4_K_M.gguf \
-  --mmproj models/gemma-4-12b-uncensored/mmproj-BF16.gguf \
-  -ngl 99 -c 8192 --flash-attn on --jinja \
-  --cache-type-k q8_0 --cache-type-v q8_0 --port 18061 --host 127.0.0.1
-
-# 2. embeddings (Voyage 4 Nano)
-./bin/llama/llama-server \
-  -m models/voyage-4-nano/voyage-4-nano-Q8_0.gguf \
-  --embedding --pooling mean -ngl 99 -c 4096 --port 18062 --host 127.0.0.1
-
-# 3. her voice (Irodori v5, speech.cpp)
-LD_LIBRARY_PATH=bin ./bin/speech serve \
-  models/irodori/Irodori-TTS-1.3B-v5-Q8_0.gguf \
-  --add-voice aiko=models/irodori/aiko.voice.gguf \
-  --port 18089 --host 127.0.0.1
-
-# 4. relay
-./.venv/bin/python relay.py --port 8092
-```
+The launch script starts only the local embedding and optional reranking
+services beside the OmniRice worker. It does not start a standalone Gemma,
+SenseVoice, or Irodori server.
 
 Open http://localhost:8092 and Aiko starts after her bow. Your words and Aiko's
 replies appear in the chat panel.
@@ -368,11 +328,12 @@ front-desk handbook rather than a second copy of her memories.
 - Disable with `KNOWLEDGE_ENABLED=0`, move the index with
   `KNOWLEDGE_DB=path` in `.env`.
 
-## Speech synthesis
+## Speech recognition and synthesis
 
-`launch.sh` starts the local Irodori-TTS service by default. Set
-`IRODORI_URL` and `IRODORI_VOICE` in `.env` to use another compatible service
-or voice profile.
+OmniRice.cpp loads SenseVoice and Irodori-TTS directly from the same GGUF
+bundle used by Gemma. The relay sends microphone audio and reply text to the
+persistent OmniRice worker; `launch.sh` starts no separate ASR or TTS server.
+The bundled Aiko reference voice is selected with `IRODORI_VOICE=aiko`.
 
 ## Credits and licenses
 

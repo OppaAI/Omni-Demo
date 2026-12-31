@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # setup.sh — install every dependency and put everything under this repo:
-#   models/  brain (Gemma 4 12B), embeddings (Voyage 4 Nano), voice
-#            (Irodori v5 Q8), voice profile (aiko.voice.gguf), ASR
-#            (SenseVoice) and the voice reference wav
-#   bin/     llama-server, speech (speech.cpp), sense-voice-main
+#   models/  optional legacy Gemma, embeddings, and reranker models
+#   model/   the single OmniRice bundle, containing Gemma, vision,
+#            SenseVoice, Irodori, and the bundled Aiko voice
+#   bin/     llama-server and the speech.cpp runtime library
 # Idempotent: existing files are kept. Overridable via env vars:
-#   MODELS, BIN, REF_WAV, SPEECH_VERSION, LLAMA_RELEASE,
-#   GEMMA_DIR, EMBED_DIR.
+#   MODELS, BIN, LLAMA_RELEASE, GEMMA_DIR, EMBED_DIR.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -14,10 +13,6 @@ MODELS="${MODELS:-$ROOT/models}"
 BIN="${BIN:-$ROOT/bin}"
 GEMMA_DIR="${GEMMA_DIR:-$MODELS/gemma-4-12b-uncensored}"
 EMBED_DIR="${EMBED_DIR:-$MODELS/voyage-4-nano}"
-IRODORI_DIR="$MODELS/irodori"
-SENSEVOICE_DIR="$MODELS/sensevoice"
-REF_WAV="${REF_WAV:-$MODELS/aiko.wav}"
-SPEECH_VERSION="${SPEECH_VERSION:-0.20.0}"
 LLAMA_RELEASE="${LLAMA_RELEASE:-b13708}"
 
 # --- system prerequisites (install via apt when missing) ----------------
@@ -34,8 +29,6 @@ need_cmd cmake cmake
 need_cmd make make
 need_cmd g++ g++
 need_cmd cargo cargo
-need_cmd ffmpeg ffmpeg
-need_cmd ffprobe ffmpeg
 if ! python3 -c 'import venv' >/dev/null 2>&1; then
     missing+=("python3-venv")
 fi
@@ -112,56 +105,13 @@ if [ ! -f "$RERANKER_DIR/qwen3-reranker-0.6b-q8_0.gguf" ]; then
         qwen3-reranker-0.6b-q8_0.gguf --local-dir "$RERANKER_DIR"
 fi
 
-# --- TTS: speech.cpp binary + Irodori v5 Q8_0 ----------------------------
-mkdir -p "$BIN" "$IRODORI_DIR" "$SENSEVOICE_DIR"
-if [ ! -x "$BIN/speech" ]; then
+# --- speech.cpp runtime library used in-process by OmniRice -------------
+mkdir -p "$BIN"
+if [ ! -f "$BIN/libspeech.so.4" ]; then
     tmp="$(mktemp -d)"
-    curl -fsSL -o "$tmp/speech.zip" \
-        "https://github.com/nyosegawa/speech.cpp/releases/download/v${SPEECH_VERSION}/speech-${SPEECH_VERSION}-linux-x64-vulkan.zip"
+    curl -fsSL -o "$tmp/speech.zip"         "https://github.com/nyosegawa/speech.cpp/releases/download/v0.20.0/speech-0.20.0-linux-x64-vulkan.zip"
     unzip -o -q "$tmp/speech.zip" -d "$BIN"
     rm -rf "$tmp"
-fi
-if [ ! -f "$IRODORI_DIR/Irodori-TTS-1.3B-v5-Q8_0.gguf" ]; then
-    "$HF" download sakasegawa/Irodori-TTS-v5-Small-GGUF \
-        Irodori-TTS-1.3B-v5-Q8_0.gguf \
-        --local-dir "$IRODORI_DIR"
-fi
-
-# --- her voice profile (built once from a <=120 s reference recording) --
-if [ ! -f "$IRODORI_DIR/aiko.voice.gguf" ]; then
-    if [ ! -f "$REF_WAV" ]; then
-        echo "voice reference not found: $REF_WAV" >&2
-        echo "put her reference recording there or run: REF_WAV=/path/to/recording.wav ./setup.sh" >&2
-        exit 1
-    fi
-    DUR="$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$REF_WAV")"
-    SRC="$REF_WAV"
-    if awk -v d="$DUR" 'BEGIN{exit !(d>120)}'; then
-        SRC="$IRODORI_DIR/aiko_trim.wav"
-        ffmpeg -y -v error -i "$REF_WAV" -t 100 "$SRC"
-        echo "reference is ${DUR}s > 120s cap - using a 100s trimmed copy (original untouched)"
-    fi
-    LD_LIBRARY_PATH="$BIN${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-        "$BIN/speech" voice "$IRODORI_DIR/Irodori-TTS-1.3B-v5-Q8_0.gguf" \
-        "$SRC" "$IRODORI_DIR/aiko.voice.gguf"
-fi
-
-# --- ASR: SenseVoice binary + model (local, for user transcripts) --------
-if [ ! -x "$BIN/sense-voice-main" ]; then
-    src="$ROOT/build/SenseVoice.cpp"
-    if [ ! -d "$src/.git" ]; then
-        mkdir -p "$ROOT/build"
-        git clone --depth 1 https://github.com/lovemefan/SenseVoice.cpp.git "$src"
-    fi
-    git -C "$src" submodule update --init --recursive --depth 1
-    cmake -S "$src" -B "$src/build" -DCMAKE_BUILD_TYPE=Release
-    cmake --build "$src/build" -j "$(nproc)"
-    built="$(find "$src/build" -type f -name sense-voice-main | head -n 1)"
-    install -m 0755 "$built" "$BIN/sense-voice-main"
-fi
-if [ ! -f "$SENSEVOICE_DIR/sense-voice-small-q8_0.gguf" ]; then
-    "$HF" download lovemefan/sense-voice-gguf \
-        sense-voice-small-q8_0.gguf --local-dir "$SENSEVOICE_DIR"
 fi
 
 # --- brain runtime: llama-server ----------------------------------------
@@ -181,7 +131,6 @@ if [ ! -f "$ROOT/.env" ]; then
     cat > "$ROOT/.env" <<EOF
 BRAIN=gemma
 GEMMA_URL=http://127.0.0.1:18061
-IRODORI_URL=http://127.0.0.1:18089
 IRODORI_VOICE=aiko
 EMBED_URL=http://127.0.0.1:18062
 EMBED_MODEL=voyage-4-nano
