@@ -1,87 +1,89 @@
-# Omni Demo — Aiko, local voice companion (no cloud APIs)
+# Omni Demo
 
-Browser mic → relay → **OmniRice E4B** (OmniRice.cpp, local text and vision, tools)
-→ **Irodori TTS** her voice → browser.
-Speech input is transcribed locally with **SenseVoice** so every turn shows
-what you said next to Aiko's reply.
+Omni Demo is a local voice and vision assistant named Aiko. The browser
+connects to a Python relay, which transcribes speech with SenseVoice, sends
+text and optional camera images to the OmniRice E4B model through the
+persistent OmniRice.cpp worker, and plays generated speech with Irodori-TTS.
+The relay also provides local tools, memory, knowledge retrieval, and optional
+web search.
 
+```text
+Browser ── WebSocket ──> Python relay
+                           ├── SenseVoice: local speech recognition
+                           ├── OmniRice.cpp worker: local Gemma 4 E4B text and vision inference
+                           ├── Tools, conversation memory, and knowledge retrieval
+                           ├── Voyage embeddings and optional reranking
+                           └── Irodori-TTS: local speech synthesis
+Browser <── transcript, reply text, and audio ──┘
 ```
-Browser mic --(WS /ws)--> relay.py --(persistent local worker)--> OmniRice.cpp (OmniRice E4B)
-                             ├─ SenseVoice (local ASR) -> user transcript bubble + language/tool routing
-                             ├─ memory.py (memory.db: SQLite FTS5/graph) + knowledge.py (knowledge.db: Obsidian Markdown)
-                             ├─ embeddings.py --> Voyage 4 Nano :18062 (llama-server, 2048-dim)
-                             ├─ rerank.py --> Qwen3-Reranker 0.6B Q8 :18063 (llama-server, yes/no logprob scoring)
-                             ├─ tools: check_time, get_weather, search_knowledge
-                             └─ Irodori TTS :18089
-                             <--(WS: heard + transcript + WAV)--- browser
-```
 
-She replies in the language you speak (Japanese/English), with live
-time/weather via local tools and company/visitor answers from her local
-knowledge base. Transcript streams as she thinks, audio follows per sentence.
+The demo supports English and Japanese, typed messages, sampled camera frames,
+and local tool calls for time, weather, and knowledge-base searches. Model
+inference, speech recognition, and speech synthesis run locally. Web search,
+email access, and explicitly configured external services make network
+requests.
 
 ## Layout
 
-- `relay.py` — serves the page on :8092, transcribes the mic with
-  SenseVoice, relays audio to Gemma, speaks the reply with the selected TTS
-  backend, runs tools/memory/knowledge.
-- `SOUL.md` — her persona and delivery-tag menu (loaded from the repo;
-  `USER_NAME` is substituted from `.env`).
-- `USER.md` — optional local profile for facts and preferences about you;
-  loaded alongside `SOUL.md` at startup and gitignored. Set `USER_FILE` in
-  `.env` to use a different profile. Restart the relay after editing it.
-- `memory.py` — local layered personal memory (`memory.db`, SQLite + FTS5).
-- `embeddings.py` — shared local embedder: Voyage 4 Nano via `EMBED_URL`,
-  with hashing fallback when the embedding server is down.
-- `rerank.py` — optional local cross-encoder client for memory/KB recall
-  (Qwen3-Reranker 0.6B Q8 via `RERANK_URL`; graceful fallback when down).
-- `knowledge.py` — curated Markdown/Obsidian archive (`knowledge.db`,
-  SQLite + FTS5 + sqlite-vec, same embedding stack as memory).
-- `knowledge/` — drop Markdown notes here, or point `KNOWLEDGE_DIR` in `.env`
-  at an Obsidian vault.
-- `index.html` — hands-free conversation page + Three.js avatar (`Aiko.vrm`). Your
-  transcript appears in a blue bubble, Aiko's reply in a purple one.
-- `mic-worklet.js` — 24 kHz 16-bit mono PCM chunks.
-- `emotion.mjs` — maps Aiko's reply emojis and delivery tags to her VRM
-  expressions, blending them with her existing blinking and lip sync.
-- `setup.sh` — installs system/Python dependencies, downloads all weights
-  into `models/`, puts binaries in `bin/`, builds the `aiko` voice profile,
-  and writes `.env`.
-- `launch.sh` — starts brain + embeddings + TTS + relay, Ctrl-C stops all.
-- `run.sh` — relay only (assumes brain/embeddings/TTS already running).
-- `models/`, `bin/`, `.venv/`, `.env`, `memory.db`, `knowledge.db` — local
-  only, gitignored.
+- `relay.py` — WebSocket and static-file server, request routing, tool
+  execution, and model integration.
+- `launch.sh` — starts the model worker, embedding and reranking services,
+  speech synthesis, and the relay. Press Ctrl-C to stop them.
+- `setup.sh` — installs Python dependencies and downloads auxiliary models
+  and binaries used by the demo.
+- `model/` — local OmniRice E4B bundle; Git-ignored.
+- `models/` and `bin/` — local auxiliary models and service binaries;
+  Git-ignored.
+- `memory.py`, `embeddings.py`, `rerank.py`, and `knowledge.py` — local
+  conversation memory, vector search, reranking, and Markdown retrieval.
+- `index.html`, `mic-worklet.js`, and `emotion.mjs` — browser interface,
+  microphone capture, and avatar expression mapping.
+- `SOUL.md` — assistant persona and response style.
+- `USER.md` — optional local profile; Git-ignored. Set `USER_FILE` in `.env`
+  to load it from another path.
+- `.env`, `.venv/`, `memory.db`, and `knowledge.db` — local configuration,
+  dependencies, and runtime data; Git-ignored.
 
 ## Installation
 
-Prerequisites (installed automatically via apt when missing): Python 3.12 +
-venv, `ffmpeg`, `curl`, `unzip`, `git`, `cmake`, `make`, `g++`.
+Prerequisites: Python 3.12, CMake, a C++ toolchain, `ffmpeg`, and `curl`.
+`setup.sh` installs Python and system dependencies supported by the local
+distribution.
 
 ```bash
-./setup.sh        # installs deps, downloads models to models/, builds bin/, writes .env
-./launch.sh       # brain + embeddings + TTS + relay
+./setup.sh        # installs dependencies and downloads auxiliary demo assets
+./launch.sh       # starts the model worker, services, and browser relay
 ```
 
-Models and app binaries live inside this repo:
+Place the OmniRice bundle at:
+
+```text
+model/omnirice-0.1-e4b-i1-q4_k_m.gguf
+```
+
+Download it from the
+[OmniRice model repository](https://huggingface.co/OppaAI/OmniRice-0.1-E4B-GGUF).
+The `model/` directory is excluded from Git. The worker executable defaults to
+`~/OmniRice.cpp/build-native/omnirice`; set `OMNIRICE_BIN` in `.env` to use
+another build. The runtime requires shared libraries built from a compatible
+llama.cpp revision. See the [OmniRice.cpp build guide](../OmniRice.cpp/README.md).
+
+`setup.sh` also provisions these local auxiliary assets:
 
 ```
-models/gemma-4-12b-uncensored/gemma-4-12B-it-uncensored-Q4_K_M.gguf
-models/gemma-4-12b-uncensored/mmproj-BF16.gguf
 models/voyage-4-nano/voyage-4-nano-Q8_0.gguf
 models/qwen3-reranker/qwen3-reranker-0.6b-q8_0.gguf
 models/irodori/Irodori-TTS-1.3B-v5-Q8_0.gguf
 models/irodori/aiko.voice.gguf
 models/sensevoice/sense-voice-small-q8_0.gguf
-models/aiko.wav                 # reference recording (not in git)
 bin/llama/llama-server
 bin/speech (+ libspeech.so)
 bin/sense-voice-main
 ```
 
-The uncensored GGUF repository does not include an image projector. Setup
-downloads `mmproj-BF16.gguf` from Unsloth's Gemma 4 12B Instruct GGUF repo;
-the projector is compatible with the uncensored text weights. Use a
-llama.cpp build from 2026-06-04 or newer for Gemma 4 Unified support.
+The `llama-server` binary is used by the embedding and reranking services.
+Set `GEMMA_BACKEND=llama-server` only to use the optional legacy Gemma 4 12B
+HTTP backend. OmniRice.cpp is the default assistant backend.
 
 Set `AIKO_TIMEZONE=America/Vancouver` in `.env` to use Vancouver's local time
 for date and time questions, including daylight saving time. If unset, Aiko
