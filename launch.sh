@@ -50,6 +50,10 @@ wait_health() {  # url, name, optional child pid and log path
 GEMMA_EXTERNAL="${GEMMA_EXTERNAL:-0}"
 GEMMA_HEALTH_URL="${GEMMA_URL:-http://127.0.0.1:18061}/health"
 if [ "$GEMMA_EXTERNAL" = "1" ]; then
+    if [ "$GEMMA_URL" = "http://127.0.0.1:8010" ] && ! curl -fs -m 2 "$GEMMA_URL/health" >/dev/null 2>&1; then
+        echo "starting whole-model stage-06 server (:8010)..."
+        (cd "$HOME/llm-playground" && "$HOME/llm-playground/.venv/bin/python" stage-06-gemma-irodori/serve.py --full-gpu --direct --bundle models/gemma4-irodori/omnirice-0.1-e4b-i1-iq4_xs.gguf --host 127.0.0.1 --port 8010 > /tmp/aiva-whole.log 2>&1 &)
+    fi
     echo "using external Gemma brain ($GEMMA_URL)..."
     wait_health "$GEMMA_HEALTH_URL" gemma
 else
