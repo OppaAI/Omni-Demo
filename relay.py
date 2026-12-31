@@ -342,12 +342,15 @@ class OmniRiceWorker:
     """Persistent local worker backed by the standalone OmniRice.cpp runtime."""
 
     def __init__(self, executable: str, bundle: str, device: str = "",
-                 gpu_layers: int = 0, ctx_size: int = 8192, threads: int = 4):
+                 gpu_layers: int = 0, ctx_size: int = 8192, threads: int = 4,
+                 voice_ref: str = ""):
         self.command = [executable, "--worker", "-m", bundle,
                         "-ngl", str(gpu_layers), "-c", str(ctx_size),
                         "-t", str(threads)]
         if device:
             self.command.extend(["--device", device])
+        if voice_ref:
+            self.command.extend(["--voice-ref", voice_ref])
         self.process = None
         self.lock = threading.Lock()
 
@@ -1313,7 +1316,8 @@ async def main(host: str, port: int, config: dict) -> None:
         device=config.get("OMNIRICE_DEVICE", ""),
         gpu_layers=int(config.get("OMNIRICE_GPU_LAYERS", "0")),
         ctx_size=int(config.get("OMNIRICE_CTX_SIZE", "8192")),
-        threads=int(config.get("OMNIRICE_THREADS", "4")))
+        threads=int(config.get("OMNIRICE_THREADS", "4")),
+        voice_ref=config.get("OMNIRICE_VOICE_REF", ""))
     tts = IrodoriTTS(worker, config.get("IRODORI_VOICE", "aiko"))
     memory = None
     extractor = None
