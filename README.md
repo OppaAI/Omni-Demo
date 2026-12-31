@@ -64,7 +64,7 @@ model/omnirice-0.1-e4b-i1-q4_k_m.gguf
 Download it from the
 [OmniRice model repository](https://huggingface.co/OppaAI/OmniRice-0.1-E4B-GGUF).
 The `model/` directory is excluded from Git. The worker executable defaults to
-`~/OmniRice.cpp/build-native/omnirice`; set `OMNIRICE_BIN` in `.env` to use
+`~/OmniRice.cpp/build-native/bin/omnirice`; set `OMNIRICE_BIN` in `.env` to use
 another build. The runtime requires shared libraries built from a compatible
 llama.cpp revision. See the [OmniRice.cpp build guide](../OmniRice.cpp/README.md).
 

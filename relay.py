@@ -1311,7 +1311,7 @@ def start_memory_maintenance(memory, config: dict, extractor=None,
 
 async def main(host: str, port: int, config: dict) -> None:
     worker = OmniRiceWorker(
-        config.get("OMNIRICE_BIN", str(Path.home() / "OmniRice.cpp/build-native/omnirice")),
+        config.get("OMNIRICE_BIN", str(Path.home() / "OmniRice.cpp/build-native/bin/omnirice")),
         config.get("OMNIRICE_BUNDLE", str(ROOT / "model/omnirice-0.1-e4b-i1-q4_k_m.gguf")),
         device=config.get("OMNIRICE_DEVICE", ""),
         gpu_layers=int(config.get("OMNIRICE_GPU_LAYERS", "0")),
