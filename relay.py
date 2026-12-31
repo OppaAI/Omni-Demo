@@ -391,7 +391,7 @@ class OmniRiceWorker:
                                  "language": language})
         return response.get("raw", "")
 
-    def speak(self, text: str, voice: str = "aiko") -> bytes:
+    def speak(self, text: str, voice: str = "bundled") -> bytes:
         response = self.request({"op": "tts", "text": text, "voice": voice})
         return base64.b64decode(response.get("audio", ""), validate=True)
 
@@ -1318,7 +1318,7 @@ async def main(host: str, port: int, config: dict) -> None:
         ctx_size=int(config.get("OMNIRICE_CTX_SIZE", "8192")),
         threads=int(config.get("OMNIRICE_THREADS", "4")),
         voice_ref=config.get("OMNIRICE_VOICE_REF", ""))
-    tts = IrodoriTTS(worker, config.get("IRODORI_VOICE", "aiko"))
+    tts = IrodoriTTS(worker, config.get("IRODORI_VOICE", "bundled"))
     memory = None
     extractor = None
     rerank_hook = None
@@ -1405,7 +1405,7 @@ if __name__ == "__main__":
     cfg = load_env()
     cfg.setdefault("SOUL_FILE", str(pathlib.Path(__file__).resolve().parent / "SOUL.md"))
     cfg.setdefault("USER_NAME", "Oppa")
-    cfg.setdefault("IRODORI_VOICE", "aiko")
+    cfg.setdefault("IRODORI_VOICE", "bundled")
     cfg.setdefault("GEMMA_URL", "http://127.0.0.1:18061")
     cfg.setdefault("INSTRUCTIONS", "You are a friendly voice assistant.")
     cfg["SYSTEM"] = load_system_prompt(cfg)

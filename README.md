@@ -333,11 +333,12 @@ front-desk handbook rather than a second copy of her memories.
 OmniRice.cpp loads SenseVoice and Irodori-TTS directly from the same GGUF
 bundle used by Gemma. The relay sends microphone audio and reply text to the
 persistent OmniRice worker; `launch.sh` starts no separate ASR or TTS server.
-The bundled Aiko reference voice is selected with `IRODORI_VOICE=aiko`.
+The demo selects the embedded reference with `IRODORI_VOICE=bundled`; the
+`Aiko` persona name stays in the demo layer. The engine also accepts `aiva`
+as a compatibility alias for the bundled recording.
 To use your own reference recording, set `OMNIRICE_VOICE_REF` to its WAV path
 and set `IRODORI_VOICE=custom` in `.env`. The worker loads it once at startup
-and makes it available as the `custom` voice; the bundled `aiko` voice remains
-available. For example:
+and makes it available as the `custom` voice. For example:
 
 ```dotenv
 OMNIRICE_VOICE_REF="/home/oppa-ai/voices/my-reference.wav"
