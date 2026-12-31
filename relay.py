@@ -847,8 +847,8 @@ def display_reply(text: str) -> str:
     text = re.sub(r"\[[^\]]{1,80}\]", "", text or "")
     if re.search(r"[\u3040-\u30ff\u3400-\u9fff]", text):
         text = re.sub(r"</?\s*[A-Za-z][\w:.-]*(?:\s+[^<>]*?)?\s*/?>", "", text)
-    text = re.sub(r"</?(?:soft|whisper|slow|fast|forceful|emphasis|stress)>",
-                  "", text, flags=re.IGNORECASE)
+    else:
+        text = re.sub(r"</?\s*[A-Za-z][\w:.-]*(?:\s+[^<>]*?)?\s*/?>", "", text)
     return re.sub(r"\s{2,}", " ", text).strip()
 
 
