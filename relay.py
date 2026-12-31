@@ -538,10 +538,9 @@ class GemmaBrain:
         elif proactive or text_input:
             content = [{"type":"text", "text":prompt}]
         else:
-            content = [
-                {"type":"input_audio", "input_audio":{"data":audio_b64, "format":"wav"}},
-                {"type":"text", "text":prompt},
-            ]
+            # The prompt already contains the SenseVoice transcript; the
+            # E4B decoder has no audio encoder, so don't attach raw audio.
+            content = [{"type": "text", "text": prompt}]
         messages = ([{"role": "system", "content": self.system}]
                     if self.system else []) + history + [
                         {"role": "user", "content": content}]
@@ -569,36 +568,63 @@ class GemmaBrain:
                 headers={"Content-Type": "application/json"})
             pieces = []
             tool_calls = {}
-            with urllib.request.urlopen(req, timeout=180) as resp:
-                for raw in resp:
-                    line = raw.decode("utf-8", "replace").strip()
-                    if not line.startswith("data:"):
-                        continue
-                    data = line[5:].strip()
-                    if data == "[DONE]":
-                        break
-                    try:
-                        chunk = json.loads(data)
-                    except json.JSONDecodeError:
-                        continue
-                    delta = chunk.get("choices", [{}])[0].get("delta", {})
-                    piece = delta.get("content") or ""
-                    if piece:
-                        pieces.append(piece)
-                        # Hold text until the round resolves: hedged
-                        # drafts (later corrected by a tool round) must
-                        # never reach the voice.
-                        pass
-                    for tc in delta.get("tool_calls") or []:
-                        idx = tc.get("index", 0)
-                        cur = tool_calls.setdefault(
-                            idx, {"id": tc.get("id") or "",
-                                  "name": (tc.get("function") or {}).get("name") or "",
-                                  "args": ""})
-                        fn = tc.get("function") or {}
-                        if fn.get("name"):
-                            cur["name"] = fn["name"]
-                        cur["args"] += fn.get("arguments") or ""
+            try:
+                resp = urllib.request.urlopen(req, timeout=180)
+            except urllib.error.HTTPError as exc:
+                if exc.code != 400:
+                    raise
+                # Whole-model stage-06 server is non-streaming only; retry once without streaming.
+                fallback_body = json.dumps({
+                    **json.loads(body.decode()),
+                    "stream": False,
+                }).encode()
+                req = urllib.request.Request(
+                    f"{self.base}/v1/chat/completions", data=fallback_body,
+                    headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=180) as resp:
+                    result = json.load(resp)
+                message = result.get("choices", [{}])[0].get("message", {})
+                if message.get("content"):
+                    pieces.append(str(message["content"]))
+                for tc in message.get("tool_calls") or []:
+                    fn = tc.get("function") or {}
+                    args = fn.get("arguments") or ""
+                    tool_calls[len(tool_calls)] = {
+                        "id": tc.get("id") or "",
+                        "name": fn.get("name") or "",
+                        "args": args if isinstance(args, str) else json.dumps(args, ensure_ascii=False),
+                    }
+            else:
+                with resp:
+                    for raw in resp:
+                        line = raw.decode("utf-8", "replace").strip()
+                        if not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data)
+                        except json.JSONDecodeError:
+                            continue
+                        delta = chunk.get("choices", [{}])[0].get("delta", {})
+                        piece = delta.get("content") or ""
+                        if piece:
+                            pieces.append(piece)
+                            # Hold text until the round resolves: hedged
+                            # drafts (later corrected by a tool round) must
+                            # never reach the voice.
+                            pass
+                        for tc in delta.get("tool_calls") or []:
+                            idx = tc.get("index", 0)
+                            cur = tool_calls.setdefault(
+                                idx, {"id": tc.get("id") or "",
+                                      "name": (tc.get("function") or {}).get("name") or "",
+                                      "args": ""})
+                            fn = tc.get("function") or {}
+                            if fn.get("name"):
+                                cur["name"] = fn["name"]
+                            cur["args"] += fn.get("arguments") or ""
             if not tool_calls:
                 final_text = "".join(pieces)
                 text_so_far = final_text

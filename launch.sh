@@ -86,15 +86,19 @@ if [ -f "$RERANKER_DIR/qwen3-reranker-0.6b-q8_0.gguf" ]; then
     wait_health "http://127.0.0.1:18063/health" reranker "${PIDS[-1]}" /tmp/omni-rerank.log
 fi
 
-echo "starting her voice (Irodori v5 :18089)..."
-LD_LIBRARY_PATH="$BIN${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-    "$BIN/speech" serve \
-    "$IRODORI_DIR/Irodori-TTS-1.3B-v5-Q8_0.gguf" \
-    --add-voice aiko="$IRODORI_DIR/aiko.voice.gguf" \
-    --device "$SPEECH_DEVICE" \
-    --port 18089 --host 127.0.0.1 > /tmp/omni-tts.log 2>&1 &
-PIDS+=($!)
-wait_health "http://127.0.0.1:18089/health" "Irodori TTS" "${PIDS[-1]}" /tmp/omni-tts.log
+if [ "${IRODORI_URL:-http://127.0.0.1:18089}" = "http://127.0.0.1:18089" ]; then
+  echo "starting her voice (Irodori v5 :18089)..."
+  LD_LIBRARY_PATH="$BIN${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+      "$BIN/speech" serve \
+      "$IRODORI_DIR/Irodori-TTS-1.3B-v5-Q8_0.gguf" \
+      --add-voice aiko="$IRODORI_DIR/aiko.voice.gguf" \
+      --device "$SPEECH_DEVICE" \
+      --port 18089 --host 127.0.0.1 > /tmp/omni-tts.log 2>&1 &
+  PIDS+=($!)
+  wait_health "http://127.0.0.1:18089/health" "Irodori TTS" "${PIDS[-1]}" /tmp/omni-tts.log
+else
+  echo "using external voice ($IRODORI_URL)..."
+fi
 
 echo "starting relay (http://localhost:$PORT)..."
 cd "$ROOT"
