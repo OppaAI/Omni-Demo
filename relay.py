@@ -552,7 +552,7 @@ class GemmaBrain:
                 "model": "gemma-4-12B-it-uncensored",
                 "messages": messages,
                 "temperature": 0.3,
-                "max_tokens": 400,
+                "max_tokens": 160,
                 "stream": True,
                 # Last round: no tools, so a 3rd tool result always
                 # gets a spoken final reply instead of empty text.
