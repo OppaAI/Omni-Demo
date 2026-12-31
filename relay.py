@@ -814,7 +814,7 @@ class IrodoriTTS:
         # enclosed words and any square-bracket emotion directions.
         japanese = bool(re.search(r"[\u3040-\u30ff\u3400-\u9fff]", spoken))
         if japanese:
-            spoken = re.sub(r"</?\s*[A-Za-z][\w:.-]*(?:\s+[^<>]*?)?\s*/?>", "", spoken)
+            spoken = re.sub(r"</?\s*[A-Za-z][^<>]*?>", "", spoken)
         else:
             spoken = re.sub(r"</?\s*slow\s*>", "", spoken, flags=re.IGNORECASE)
         # The leading face emoji is removed by sanitize; its separator is not
@@ -822,7 +822,7 @@ class IrodoriTTS:
         spoken = re.sub(r"^\s*[:;]\s*", "", spoken)
         # A dangling emoji or delivery tag isn't a sentence to synthesize.
         # In particular, never replace an empty fragment with a greeting.
-        words = re.sub(r"</?\s*[A-Za-z][\w:.-]*(?:\s+[^<>]*?)?\s*/?>", "", display_reply(spoken))
+        words = re.sub(r"</?\s*[A-Za-z][^<>]*?>", "", display_reply(spoken))
         if not any(ch.isalnum() for ch in words):
             return b""
         # English tests showed that delivery markup can be spoken incorrectly.
@@ -846,9 +846,9 @@ def display_reply(text: str) -> str:
     """Remove voice directions while keeping the words shown in chat."""
     text = re.sub(r"\[[^\]]{1,80}\]", "", text or "")
     if re.search(r"[\u3040-\u30ff\u3400-\u9fff]", text):
-        text = re.sub(r"</?\s*[A-Za-z][\w:.-]*(?:\s+[^<>]*?)?\s*/?>", "", text)
+        text = re.sub(r"</?\s*[A-Za-z][^<>]*?>", "", text)
     else:
-        text = re.sub(r"</?\s*[A-Za-z][\w:.-]*(?:\s+[^<>]*?)?\s*/?>", "", text)
+        text = re.sub(r"</?\s*[A-Za-z][^<>]*?>", "", text)
     return re.sub(r"\s{2,}", " ", text).strip()
 
 
