@@ -553,7 +553,8 @@ class GemmaBrain:
                 "messages": messages,
                 "temperature": 0.3,
                 "max_tokens": 160,
-                "stream": True,
+                "stream": False if self.base == "http://127.0.0.1:8010" else True,
+                **({"speech": False} if self.base == "http://127.0.0.1:8010" else {}),
                 # Last round: no tools, so a 3rd tool result always
                 # gets a spoken final reply instead of empty text.
                 **({"tools": [tool for tool in TOOLS
@@ -568,15 +569,17 @@ class GemmaBrain:
                 headers={"Content-Type": "application/json"})
             pieces = []
             tool_calls = {}
-            try:
-                resp = urllib.request.urlopen(req, timeout=180)
-            except urllib.error.HTTPError as exc:
-                if exc.code != 400:
-                    raise
-                # Whole-model stage-06 server is non-streaming only; retry once without streaming.
+            non_streaming = not json.loads(body.decode())["stream"]
+            if not non_streaming:
+                try:
+                    resp = urllib.request.urlopen(req, timeout=180)
+                except urllib.error.HTTPError as exc:
+                    if exc.code != 400:
+                        raise
+                    non_streaming = True
+            if non_streaming:
                 fallback_body = json.dumps({
-                    **json.loads(body.decode()),
-                    "stream": False,
+                    **json.loads(body.decode()), "stream": False,
                 }).encode()
                 req = urllib.request.Request(
                     f"{self.base}/v1/chat/completions", data=fallback_body,
@@ -739,6 +742,7 @@ class GemmaBrain:
                              if self.system else []) +
                             [{"role": "user", "content": fallback}],
                 "temperature": 0.3, "max_tokens": 200, "stream": False,
+                **({"speech": False} if self.base == "http://127.0.0.1:8010" else {}),
                 "chat_template_kwargs": {"enable_thinking": False},
             }).encode()
             retry_req = urllib.request.Request(
