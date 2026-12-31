@@ -1313,7 +1313,7 @@ async def main(host: str, port: int, config: dict) -> None:
     worker = OmniRiceWorker(
         config.get("OMNIRICE_BIN", str(Path.home() / "OmniRice.cpp/build-native/bin/omnirice")),
         config.get("OMNIRICE_BUNDLE", str(ROOT / "model/omnirice-0.1-e4b-i1-q4_k_m.gguf")),
-        device=config.get("OMNIRICE_DEVICE", ""),
+        device=config.get("OMNIRICE_DEVICE", "CUDA0"),
         gpu_layers=int(config.get("OMNIRICE_GPU_LAYERS", "0")),
         ctx_size=int(config.get("OMNIRICE_CTX_SIZE", "8192")),
         threads=int(config.get("OMNIRICE_THREADS", "4")),
