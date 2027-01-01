@@ -1060,7 +1060,13 @@ async def page_turn(conn, config, tts, brain, history) -> None:
                 except (ValueError, base64.binascii.Error):
                     await conn.send(json.dumps({"type": "status", "status": "Camera frame could not be read."}))
             break
-    print(f"turn: received {len(buf)} PCM bytes ({len(buf)/2/24000:.2f}s)", flush=True)
+    if buf:
+        samples = memoryview(buf).cast("h")
+        peak = max(abs(sample) for sample in samples)
+        rms = (sum(sample * sample for sample in samples) / len(samples)) ** 0.5
+        print(f"turn: received {len(buf)} PCM bytes ({len(buf)/2/24000:.2f}s), peak={peak}/32768 rms={rms/32768:.4f}", flush=True)
+    else:
+        print("turn: received 0 PCM bytes", flush=True)
     if not buf and not image_data and not proactive and typed_text is None:
         await conn.send(json.dumps({"type": "transcript_done", "text":
                                     "I didn't receive any audio. Please try again."}))
@@ -1084,6 +1090,10 @@ async def page_turn(conn, config, tts, brain, history) -> None:
         heard = said_display(said)
         print(f"turn: ASR language={language}, detected={said[:5] if said else 'none'}", flush=True)
         await conn.send(json.dumps({"type": "heard", "text": heard or "(couldn't transcribe)"}))
+        if not said:
+            await conn.send(json.dumps({"type": "status", "status": "I couldn't make out that audio. Please try again or choose a speech language."}))
+            await conn.send(json.dumps({"type": "transcript_done", "text": ""}))
+            return
 
     # Stream reply text from the brain; each sentence is handed to the TTS
     # after the final text is settled.
