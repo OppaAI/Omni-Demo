@@ -348,7 +348,7 @@ def clock_question(text: str) -> str:
         r"\bwhat(?:'s| is) the date\b|\bwhat(?:'s| is) today['’]s date\b"
         r"|\bwhat (?:day|date) (?:is it|it is|is today|today)\b"
         r"|\bwhat they is it today\b"
-        r"|今日.{0,8}(?:何日|何曜日|何月)|(?:何日|何曜日).{0,8}今日", text))
+        r"|今日.{0,8}(?:何日|何曜日|何月|咩日子|幾號|星期幾)|(?:何日|何曜日).{0,8}今日", text))
     time = bool(re.search(r"\bwhat(?:'s| is) the time\b|\bwhat time is it\b"
                           r"|(?:今|現在).{0,6}何時|何時.{0,6}(?:今|現在)", text))
     return "both" if date and time else "date" if date else "time" if time else ""
@@ -503,7 +503,8 @@ class GemmaBrain:
         # ASR is also used to identify explicit clock questions.
         if said is None:
             said = transcribe(pcm24, worker=self.worker)
-        _lang_tag = "Japanese" if said.startswith("[ja]") else "English"
+        _lang_tag = {"ja": "Japanese", "yue": "Cantonese", "zh": "Mandarin Chinese", "ko": "Korean"}.get(
+            (re.match(r"^\[([a-z]{2,3})\]", said, re.I) or [None, "en"])[1].lower(), "English")
         lang_rule = f" Reply in {_lang_tag}."
         said_text = said_display(said)
         email_intent = bool(self.email_bridge and email_requested(said_text))
@@ -511,7 +512,15 @@ class GemmaBrain:
         if kind:
             now = run_tool("check_time", {}, timezone_name=self.timezone_name)
             try:
-                final = clock_answer(now, kind, _lang_tag == "Japanese")
+                if _lang_tag == "Cantonese":
+                    from datetime import datetime
+                    dt = datetime.fromisoformat(now)
+                    days = ("一", "二", "三", "四", "五", "六", "日")
+                    date_text = f"今日係{dt.year}年{dt.month}月{dt.day}號，星期{days[dt.weekday()]}。"
+                    time_text = f"依家係{dt.hour}點{dt.minute:02d}分。"
+                    final = (date_text if kind != "time" else "") + (time_text if kind != "date" else "")
+                else:
+                    final = clock_answer(now, kind, _lang_tag == "Japanese")
             except ValueError:
                 print(f"clock tool failed: {now}", flush=True)
                 final = ("ごめんね、今は日時を確認できないよ。" if _lang_tag == "Japanese"
@@ -639,7 +648,8 @@ class GemmaBrain:
         elif said:
             prompt = (web_context + kb_ctx + mem_ctx + f"The person just said: {said!r} "
                       "(an automatic transcript that may contain errors). Use the recent "
-                      "conversation to interpret likely speech recognition mistakes; "
+                      "conversation to interpret possible speech recognition mistakes; "
+                      "do not mention transcription errors unless the meaning is genuinely unclear; "
                       "ask for clarification only when the meaning remains uncertain. "
                       "You cannot hear the original audio. Reply as Aiko in "
                       "character: short, spoken-style, 2-4 sentences, "
@@ -1002,7 +1012,7 @@ def display_reply(text: str) -> str:
 
 def said_display(said: str) -> str:
     """Transcript without SenseVoice's leading language tag ([en]/[ja]/...)."""
-    return re.sub(r"^\[[a-z]{2}\]\s*", "", (said or "").strip()).strip()
+    return re.sub(r"^\[[a-z]{2,3}\]\s*", "", (said or "").strip(), flags=re.I).strip()
 
 
 def transcribe(pcm24: bytes, language: str = "auto", worker=None) -> str:
