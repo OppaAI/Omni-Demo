@@ -348,6 +348,7 @@ function bubble(kind, who, text) {
 let streamingBubble = null;
 let currentUserBubble = null;
 let replySources = [];
+let karaoke = null;
 function renderSources() {
   if (!streamingBubble || !replySources.length) return;
   let list = streamingBubble.querySelector('.sources');
@@ -390,11 +391,19 @@ function b64(bytes) {
   return btoa(s);
 }
 let playChain = Promise.resolve();
+function finishKaraoke() {
+  if (!karaoke) return;
+  if (karaoke.timer) cancelAnimationFrame(karaoke.timer);
+  if (karaoke.bubble) setBubbleText(karaoke.bubble, karaoke.text);
+  karaoke = null;
+}
 function stopPlayback() {
+  finishKaraoke();
   if (state.source) { try { state.source.stop(); } catch (_) {} state.source = null; }
   playChain = Promise.resolve();
 }
-function playWav(data, turn, emotion) {
+function playWav(data, turn, emotion, caption) {
+  const current = karaoke;
   playChain = playChain.then(async () => {
     if (turn !== state.turn || !state.live) return;
     const bytes = Uint8Array.from(atob(data), c => c.charCodeAt(0));
@@ -403,10 +412,23 @@ function playWav(data, turn, emotion) {
     setEmotion(emotion);
     const source = state.ctx.createBufferSource();
     state.source = source; source.buffer = decoded; source.connect(state.analyser);
+    if (current && current.turn === turn && caption) {
+      const chars = Array.from(current.text);
+      const start = state.ctx.currentTime;
+      const reveal = () => {
+        if (karaoke !== current || turn !== state.turn) return;
+        const fraction = Math.min(1, Math.max(0, (state.ctx.currentTime - start) / decoded.duration));
+        setBubbleText(current.bubble, chars.slice(0, Math.ceil(chars.length * fraction)).join(''));
+        chat.scrollTop = chat.scrollHeight;
+        if (fraction < 1) current.timer = requestAnimationFrame(reveal);
+      };
+      current.timer = requestAnimationFrame(reveal);
+    }
     await new Promise(resolve => { source.onended = resolve; source.start(); });
+    if (karaoke === current) finishKaraoke();
     if (state.source === source) state.source = null;
     if (turn === state.turn) emotionTimer = setTimeout(() => setEmotion('neutral'), 2500);
-  }).catch(e => system('Playback error: ' + e.message));
+  }).catch(e => { if (karaoke === current) finishKaraoke(); system('Playback error: ' + e.message); });
 }
 function ensureCtx() {
   if (!state.ctx) {
@@ -424,9 +446,19 @@ function connect() {
     if (f.turn_id !== state.turn) return;
     if (f.type === 'status') { system(f.status); return; }
     if (f.type === 'sources') { replySources = Array.isArray(f.sources) ? f.sources : []; renderSources(); return; }
-    if (f.type === 'transcript') { replyEmotion = emotionFor(f.text); setEmotion(replyEmotion); streamModel(f.text); return; }
+    if (f.type === 'transcript') {
+      replyEmotion = emotionFor(f.text); setEmotion(replyEmotion);
+      if (!karaoke || karaoke.turn !== f.turn_id) karaoke = {turn: f.turn_id, text: '', bubble: null, audio: false, timer: null};
+      karaoke.text = f.text || '';
+      if (!karaoke.bubble) { streamModel(''); karaoke.bubble = streamingBubble; }
+      return;
+    }
     if (f.type === 'transcript_done') {
-      if (f.text) streamModel(f.text); streamingBubble = null;
+      if (karaoke && karaoke.turn === f.turn_id) {
+        if (f.text) karaoke.text = f.text;
+        if (!karaoke.audio) finishKaraoke();
+      } else if (f.text) streamModel(f.text);
+      streamingBubble = null;
       const completedTurn = f.turn_id;
       playChain.then(() => {
         if (state.live && state.turn === completedTurn) { state.busy = false; state.quietSince = Date.now(); }
@@ -438,7 +470,10 @@ function connect() {
       if (vrm && isGoodbye(f.text)) waveT = 0;
       return;
     }
-    if (f.type === 'audio') playWav(f.data, f.turn_id, emotionFor(f.text, replyEmotion));
+    if (f.type === 'audio') {
+      if (karaoke && karaoke.turn === f.turn_id) karaoke.audio = true;
+      playWav(f.data, f.turn_id, emotionFor(f.text, replyEmotion), f.text);
+    }
   };
   ws.onclose = () => {
     if (state.ws !== ws) return;

@@ -290,13 +290,22 @@ def run_tool(name: str, arguments: dict, knowledge=None,
             lat, lon = place["latitude"], place["longitude"]
             wx_url = (f"https://api.open-meteo.com/v1/forecast?latitude={lat}"
                       f"&longitude={lon}&current=temperature_2m,weather_code"
-                      "&daily=temperature_2m_max,sunset&timezone=auto")
+                      "&daily=temperature_2m_max,sunset,precipitation_probability_max,precipitation_sum&timezone=auto")
             with urllib.request.urlopen(wx_url, timeout=10) as resp:
                 wx = json.load(resp)
             cur = wx.get("current") or {}
             daily = (wx.get("daily") or {})
             sunset = (daily.get("sunset") or ["?"])[0]
             where = place.get("name") or city
+            if arguments.get("forecast") == "tomorrow_rain":
+                dates = daily.get("time") or []
+                probabilities = daily.get("precipitation_probability_max") or []
+                amounts = daily.get("precipitation_sum") or []
+                if len(dates) < 2 or len(probabilities) < 2 or probabilities[1] is None:
+                    return "error: tomorrow's rain forecast is unavailable"
+                amount = amounts[1] if len(amounts) > 1 else None
+                suffix = f", forecast precipitation {amount} mm" if amount is not None else ""
+                return f"{where}, {dates[1]}: maximum precipitation probability {probabilities[1]}%{suffix}"
             return (f"{where}: {cur.get('temperature_2m')}C, "
                     f"code {cur.get('weather_code')}, "
                     f"high {((daily.get('temperature_2m_max') or ['?'])[0])}C, "
@@ -304,6 +313,30 @@ def run_tool(name: str, arguments: dict, knowledge=None,
     except Exception as exc:  # noqa: BLE001
         return f"error: {exc}"
     return f"error: unknown tool {name}"
+
+
+def accepted_search_request(text: str, history: list) -> str:
+    """Resolve a short acceptance of the assistant's most recent search offer."""
+    if not re.fullmatch(r"\s*(?:(?:yes|yeah|yep|sure|okay|ok|please|do it|go ahead|tell me|now|right now)[,.! ]*)+\s*", text, re.I):
+        return ""
+    if not history or history[-1].get("role") != "assistant":
+        return ""
+    offer = history[-1].get("content")
+    if not isinstance(offer, str) or not re.search(
+            r"\b(?:search|look up|look into|check|find|forecast)\b", offer, re.I):
+        return ""
+    if not re.search(r"\b(?:can|could|would|shall|should|if you(?:'d| would) like|let me|i(?:'ll| will)|i can|i could)\b", offer, re.I):
+        return ""
+    # Use only the latest public user request. Do not send private context to search.
+    for item in reversed(history[:-1]):
+        if item.get("role") != "user":
+            continue
+        prior = item.get("content")
+        if not isinstance(prior, str) or re.search(
+                r"\b(?:email|e-mail|inbox|password|secret|private|my files|my messages)\b", prior, re.I):
+            return ""
+        return prior.strip()[:300]
+    return ""
 
 
 def clock_question(text: str) -> str:
@@ -314,6 +347,7 @@ def clock_question(text: str) -> str:
     date = bool(re.search(
         r"\bwhat(?:'s| is) the date\b|\bwhat(?:'s| is) today['’]s date\b"
         r"|\bwhat (?:day|date) (?:is it|it is|is today|today)\b"
+        r"|\bwhat they is it today\b"
         r"|今日.{0,8}(?:何日|何曜日|何月)|(?:何日|何曜日).{0,8}今日", text))
     time = bool(re.search(r"\bwhat(?:'s| is) the time\b|\bwhat time is it\b"
                           r"|(?:今|現在).{0,6}何時|何時.{0,6}(?:今|現在)", text))
@@ -480,8 +514,29 @@ class GemmaBrain:
                 self._save_q.put((said, final))
             yield final
             return
+        accepted_request = accepted_search_request(said_text, history) if not proactive and not email_intent else ""
+        effective_request = accepted_request or said_text
+        # A direct rain forecast needs dated precipitation data, not a
+        # model-generated promise to search.
+        if (not proactive and not email_intent and
+                re.search(r"\b(?:rain|raining|precipitation)\b", effective_request, re.I) and
+                re.search(r"\b(?:tomorrow|tomorow)\b", effective_request, re.I)):
+            city_match = re.search(r"\b(?:in|for)\s+([A-Za-z][A-Za-z .'-]*?)(?=\s+(?:tomorrow|today|is|will|going)\b|[?.!,]|$)", effective_request, re.I)
+            city = city_match.group(1).strip() if city_match else "Vancouver"
+            result = run_tool("get_weather", {"city": city, "forecast": "tomorrow_rain"})
+            if result.startswith("error:"):
+                final = "Sorry, I couldn't get tomorrow's rain forecast."
+            else:
+                final = "Tomorrow's forecast: " + result + "."
+            history.extend([{"role": "user", "content": said_text},
+                            {"role": "assistant", "content": final}])
+            del history[:-14]
+            if save_memory and self.memory is not None:
+                self._save_q.put((said, final))
+            yield final
+            return
         web_context = ""
-        query = explicit_web_query(said_text) if not email_intent and not proactive else ""
+        query = (explicit_web_query(said_text) or accepted_request) if not email_intent and not proactive else ""
         search_sources = []
         if query and not self.web_search_enabled:
             final = ("ごめんね、ウェブ検索は無効になっているよ。" if _lang_tag == "Japanese"
@@ -557,8 +612,10 @@ class GemmaBrain:
                       + kb_rule + lang_rule)
         elif said:
             prompt = (web_context + kb_ctx + mem_ctx + f"The person just said: {said!r} "
-                      "(an automatic transcript that may be inaccurate; listen to the audio "
-                      "and ask for clarification if unclear). Reply as Aiko in "
+                      "(an automatic transcript that may contain errors). Use the recent "
+                      "conversation to interpret likely speech recognition mistakes; "
+                      "ask for clarification only when the meaning remains uncertain. "
+                      "You cannot hear the original audio. Reply as Aiko in "
                       "character: short, spoken-style, 2-4 sentences, "
                       "no lists or markup. Choose each sentence's delivery "
                       "tag yourself from its meaning and your genuine mood; "
@@ -663,8 +720,8 @@ class GemmaBrain:
                         "args": args if isinstance(args, str) else json.dumps(args, ensure_ascii=False),
                     }
             else:
-                with resp:
-                    for raw in resp:
+                with resp as response_stream:
+                    for raw in response_stream:
                         line = raw.decode("utf-8", "replace").strip()
                         if not line.startswith("data:"):
                             continue
@@ -704,14 +761,14 @@ class GemmaBrain:
                     r"|(currently|right now|today is) .*\d",
                     text_so_far, _re.I))
                 hedging = number_claim or bool(_re.search(
-                    r"\[(?:time|weather|city|date|tool)\]|let me check|i'll check|checking now|i don(?:'|,)t have|don\'t know|no weather|no data|unable to fetch|ちょっと待って|待ってください|確認してみ|見てみます|調べます",
+                    r"\[(?:time|weather|city|date|tool)\]|let me check|i'll check|checking now|i(?:'m| am) still checking|i(?:'m| am) on it|i(?:'ll| will) (?:find|search|look)|let me (?:find|search|look)|i don(?:'|,)t have|don\'t know|no weather|no data|unable to fetch|ちょっと待って|待ってください|確認してみ|見てみます|調べます",
                     text_so_far, _re.I))
                 if hedging and _round == 0 and not web_context:
                     # Model narrated a tool call instead of making one.
                     # Inject a completed round (tool call + live result)
                     # so the answer is grounded; else nudge for a retry.
                     import uuid as _uuid
-                    said_here = said or ""
+                    said_here = effective_request or ""
                     low = said_here.lower()
                     _wx_keys = ("weather", "forecast", "天気", "tokyo", "東京",
                                 "vancouver", "バンクーバー", "temperature",
@@ -726,8 +783,8 @@ class GemmaBrain:
                         messages.append({"role": "assistant",
                                          "content": text_so_far})
                         messages.append({"role": "user", "content":
-                                         "Use the tools now to answer "
-                                         "the question, then reply."})
+                                         "Use the appropriate available tool now if the request requires it. "
+                                         "Answer using the result; do not promise a future action."})
                         continue
                     city = ("Tokyo" if ("東京" in said_here or
                                         "tokyo" in low) else "Vancouver")
@@ -824,7 +881,7 @@ class GemmaBrain:
                 final_text = ("もう一度言ってくれる？" if _lang_tag == "Japanese"
                               else "Sorry, could you say that again?")
         # Do not speak an unfulfilled promise as if the search happened.
-        search_promise = re.search(r"\b(?:i(?:'ll| will)|let me|i(?:'m| am) (?:going to|about to))\s+(?:search|look(?: it)? up|google)\b", final_text, re.I) or (
+        search_promise = re.search(r"\b(?:i(?:'ll| will)|let me|i(?:'m| am) (?:going to|about to))\s+(?:search|look(?: it)? up|google|check|find)\b|\bi(?:'m| am) still checking\b", final_text, re.I) or (
             query and re.search(r"\b(?:i(?:'ll| will)|let me)\s+find\b", final_text, re.I))
         unsupported_claim = not search_sources and re.search(
             r"\bi\s+(?:searched|googled|looked (?:it |that )?up|checked (?:the )?(?:web|internet|search results))\b", final_text, re.I)
@@ -1141,26 +1198,20 @@ async def page_turn(conn, config, tts, brain, history) -> None:
     if not full_display:
         full = full_display = "Sorry, I couldn't respond. Please try again."
         await conn.send(json.dumps({"type": "transcript", "text": full_display}))
-    # One TTS call per sentence of the FINAL text.
-    for m in re.finditer(r"[^.!?\u3002！？]+[.!?\u3002！？][\"'”)]*|[^.!?\u3002！？]+$",
-                         full):
-        sentence = m.group(0).strip()
-        if not sentence:
-            continue
-        try:
-            wav = await asyncio.to_thread(tts.speak, sentence)
-        except Exception as exc:  # Keep the text and the session if voice fails.
-            print(f"TTS failed: {type(exc).__name__}: {exc}", flush=True)
-            await conn.send(json.dumps({"type": "status", "status":
-                                        "Voice generation failed; the reply is shown above."}))
-            break
-        if not wav:
-            continue
-        await conn.send(json.dumps({
-            "type": "audio",
-            "text": sentence,
-            "data": base64.b64encode(wav).decode(),
-        }))
+    # Generate the complete reply with one voice conditioning context.
+    try:
+        wav = await asyncio.to_thread(tts.speak, full)
+    except Exception as exc:  # Keep the text and the session if voice fails.
+        print(f"TTS failed: {type(exc).__name__}: {exc}", flush=True)
+        await conn.send(json.dumps({"type": "status", "status":
+                                    "Voice generation failed; the reply is shown above."}))
+    else:
+        if wav:
+            await conn.send(json.dumps({
+                "type": "audio",
+                "text": full,
+                "data": base64.b64encode(wav).decode(),
+            }))
     if mentions_email(said):
         print(f"turn: email reply {len(full)} chars (content omitted)", flush=True)
     else:
