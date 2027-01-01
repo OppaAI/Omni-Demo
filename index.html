@@ -399,7 +399,11 @@ function finishKaraoke() {
 }
 function stopPlayback() {
   finishKaraoke();
-  if (state.source) { try { state.source.stop(); } catch (_) {} state.source = null; }
+  if (state.source) {
+    try { state.source.stop(); } catch (_) {}
+    state.source = null;
+    if (state.worklet) state.worklet.port.postMessage('playback-off');
+  }
   playChain = Promise.resolve();
 }
 function playWav(data, turn, emotion, caption) {
@@ -412,6 +416,7 @@ function playWav(data, turn, emotion, caption) {
     setEmotion(emotion);
     const source = state.ctx.createBufferSource();
     state.source = source; source.buffer = decoded; source.connect(state.analyser);
+    if (state.worklet) { source.connect(state.worklet, 0, 1); state.worklet.port.postMessage('playback-on'); }
     if (current && current.turn === turn && caption) {
       const chars = Array.from(current.text);
       const start = state.ctx.currentTime;
@@ -426,9 +431,12 @@ function playWav(data, turn, emotion, caption) {
     }
     await new Promise(resolve => { source.onended = resolve; source.start(); });
     if (karaoke === current) finishKaraoke();
-    if (state.source === source) state.source = null;
+    if (state.source === source) {
+      state.source = null;
+      if (state.worklet) state.worklet.port.postMessage('playback-off');
+    }
     if (turn === state.turn) emotionTimer = setTimeout(() => setEmotion('neutral'), 2500);
-  }).catch(e => { if (karaoke === current) finishKaraoke(); system('Playback error: ' + e.message); });
+  }).catch(e => { if (turn === state.turn) stopPlayback(); else if (karaoke === current) finishKaraoke(); system('Playback error: ' + e.message); });
 }
 function ensureCtx() {
   if (!state.ctx) {
@@ -494,7 +502,7 @@ async function micSetup() {
   const settings = state.mic.getAudioTracks()[0]?.getSettings();
   if (settings?.echoCancellation === false)
     system('Echo cancellation is unavailable; headphones can prevent false interruptions.');
-  const worklet = new AudioWorkletNode(state.ctx, 'mic-processor');
+  const worklet = new AudioWorkletNode(state.ctx, 'mic-processor', {numberOfInputs: 2, numberOfOutputs: 1, outputChannelCount: [1]});
   const sink = state.ctx.createGain(); sink.gain.value = 0;
   state.ctx.createMediaStreamSource(state.mic).connect(worklet); worklet.connect(sink); sink.connect(state.ctx.destination);
   state.worklet = worklet;
