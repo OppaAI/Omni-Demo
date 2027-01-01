@@ -400,20 +400,24 @@ class OmniRiceWorker:
                 or response.get("irodori") != "ok"):
             raise RuntimeError(f"OmniRice worker needs Gemma, SenseVoice, and Irodori enabled: {response}")
 
-    def request(self, body: dict) -> dict:
+    def request(self, body: dict, on_audio=None) -> dict:
         with self.lock:
             if self.process is None or self.process.poll() is not None:
                 raise RuntimeError("OmniRice worker is not running")
             assert self.process.stdin is not None and self.process.stdout is not None
             self.process.stdin.write(json.dumps(body, ensure_ascii=False) + "\n")
             self.process.stdin.flush()
-            line = self.process.stdout.readline()
-            if not line:
-                raise RuntimeError("OmniRice worker exited without a response")
-            result = json.loads(line)
-            if "error" in result:
-                raise RuntimeError(f"OmniRice inference failed: {result['error']}")
-            return result
+            while True:
+                line = self.process.stdout.readline()
+                if not line:
+                    raise RuntimeError("OmniRice worker exited without a response")
+                result = json.loads(line)
+                if "error" in result:
+                    raise RuntimeError(f"OmniRice inference failed: {result['error']}")
+                if on_audio is not None and result.get("event") == "audio":
+                    on_audio(result["audio"])
+                else:
+                    return result
 
     def chat(self, body: dict) -> dict:
         body = {key: value for key, value in body.items()
@@ -428,6 +432,11 @@ class OmniRiceWorker:
     def speak(self, text: str, voice: str = "bundled") -> bytes:
         response = self.request({"op": "tts", "text": text, "voice": voice})
         return base64.b64decode(response.get("audio", ""), validate=True)
+
+    def stream_speech(self, text: str, voice: str, on_audio) -> None:
+        reply = self.request({"op": "tts", "text": text, "voice": voice, "stream": True}, on_audio)
+        if reply.get("audio"):  # Older workers return one WAV.
+            on_audio(reply["audio"])
 
     def close(self) -> None:
         if self.process is not None and self.process.poll() is None:
@@ -570,7 +579,6 @@ class GemmaBrain:
                            "Use these as evidence, be clear that they are search snippets, "
                            "and do not claim you read full pages. Answer now using the results, rather than promising to search later. Source links are shown separately.\n"
                            + json.dumps(sources, ensure_ascii=False) + "\n")
-        audio_b64 = base64.b64encode(pcm24_to_wav16(pcm24)).decode() if pcm24 else ""
         mem_ctx = ""
         if self.memory is not None and said_text:
             try:
@@ -597,7 +605,7 @@ class GemmaBrain:
                       + "Avoid repetitive check-ins, lists, and markup." + lang_rule)
         elif image_data:
             prompt = (web_context + kb_ctx + mem_ctx +
-                      (f"The user said: {said_text!r}. A current camera frame is attached; answer the user’s request. " if audio_b64 or text_input else "The user intentionally shared a camera snapshot and asks what you notice. ") +
+                      (f"The user said: {said_text!r}. A current camera frame is attached; answer the user’s request. " if pcm24 or text_input else "The user intentionally shared a camera snapshot and asks what you notice. ") +
                       "Describe visible details without guessing identity, health, or other sensitive traits. "
                       "Reply as Aiko in character: short, spoken-style, 2-4 sentences, no lists or markup. "
                       "Choose each sentence's delivery tag yourself from its meaning and your genuine mood; "
@@ -805,6 +813,11 @@ class GemmaBrain:
                                                   timezone_name=self.timezone_name))})
                     continue
                 break
+            used_ids = set()
+            for call in tool_calls.values():
+                if not call["id"] or call["id"] in used_ids:
+                    call["id"] = "call_" + secrets.token_hex(8)
+                used_ids.add(call["id"])
             messages.append({"role": "assistant", "content": "".join(pieces) or None,
                              "tool_calls": [
                                  {"id": c["id"], "type": "function",
@@ -815,8 +828,10 @@ class GemmaBrain:
                 try:
                     args = json.loads(c["args"]) if c["args"] else {}
                 except json.JSONDecodeError:
-                    args = {}
-                if c["name"] == "read_email":
+                    args = None
+                if not isinstance(args, dict):
+                    result = "error: tool arguments must be a JSON object"
+                elif c["name"] == "read_email":
                     if not email_intent:
                         result = "error: email access was not requested"
                     elif email_tool_calls >= 3:
@@ -844,7 +859,7 @@ class GemmaBrain:
                     except (TypeError, ValueError):
                         pass
                 messages.append({"role": "tool", "tool_call_id": c["id"],
-                                 "content": json.dumps(result)})
+                                 "name": c["name"], "content": result})
         if email_intent and (email_tool_calls == 0 or email_tool_failed):
             final_text = ("ごめんね、メールにアクセスできなかったよ。設定を確認してね。" if _lang_tag == "Japanese"
                           else "Sorry, I couldn't access your email. Please check the email connection.")
@@ -932,7 +947,7 @@ class IrodoriTTS:
         self.worker = worker
         self.voice = voice
 
-    def speak(self, text: str) -> bytes:
+    def spoken_text(self, text: str) -> str:
         spoken = sanitize(text)
         japanese = bool(re.search(r"[\u3040-\u30ff\u3400-\u9fff]", spoken))
         if japanese:
@@ -942,10 +957,19 @@ class IrodoriTTS:
         spoken = re.sub(r"^\s*[:;]\s*", "", spoken)
         words = re.sub(r"</?\s*[A-Za-z][^<>]*?>", "", display_reply(spoken))
         if not any(ch.isalnum() for ch in words):
-            return b""
+            return ""
         if not japanese:
             spoken = re.sub(r"^\s*[:;]\s*", "", display_reply(spoken))
-        return self.worker.speak(spoken, self.voice)
+        return spoken
+
+    def speak(self, text: str) -> bytes:
+        spoken = self.spoken_text(text)
+        return self.worker.speak(spoken, self.voice) if spoken else b""
+
+    def stream_speech(self, text: str, on_audio) -> None:
+        spoken = self.spoken_text(text)
+        if spoken:
+            self.worker.stream_speech(spoken, self.voice, on_audio)
 
 
 def display_reply(text: str) -> str:
@@ -1096,7 +1120,12 @@ async def page_turn(conn, config, tts, brain, history) -> None:
                     selected_language = candidate
             if capped:
                 continue  # discard tail until end_turn, no second reply
-            chunk = base64.b64decode(frame["data"])
+            try:
+                chunk = base64.b64decode(frame.get("data", ""), validate=True)
+            except (ValueError, TypeError):
+                continue
+            if len(chunk) % 2:
+                continue  # Partial PCM samples cannot be decoded.
             if len(buf) + len(chunk) > MAX_TURN_BYTES:
                 capped = True
                 await conn.send(json.dumps(
@@ -1152,8 +1181,7 @@ async def page_turn(conn, config, tts, brain, history) -> None:
             await conn.send(json.dumps({"type": "transcript_done", "text": ""}))
             return
 
-    # Stream reply text from the brain; each sentence is handed to the TTS
-    # after the final text is settled.
+    # Deliver reply text and sources while the brain finishes the turn.
     loop = asyncio.get_running_loop()
     piece_q: "asyncio.Queue" = asyncio.Queue()
 
@@ -1198,20 +1226,48 @@ async def page_turn(conn, config, tts, brain, history) -> None:
     if not full_display:
         full = full_display = "Sorry, I couldn't respond. Please try again."
         await conn.send(json.dumps({"type": "transcript", "text": full_display}))
-    # Generate the complete reply with one voice conditioning context.
     try:
-        wav = await asyncio.to_thread(tts.speak, full)
-    except Exception as exc:  # Keep the text and the session if voice fails.
+        if isinstance(tts, IrodoriTTS):
+            audio_queue = asyncio.Queue()
+            turn_closed = threading.Event()
+
+            def publish(data, error=None):
+                if not turn_closed.is_set():
+                    loop.call_soon_threadsafe(audio_queue.put_nowait, (data, error))
+
+            def synthesize():
+                try:
+                    tts.stream_speech(full, publish)
+                except Exception as exc:
+                    publish(None, exc)
+                else:
+                    publish(None)
+
+            # The thread drains the worker protocol if a barge-in cancels this turn.
+            audio_task = asyncio.create_task(asyncio.to_thread(synthesize))
+            try:
+                while True:
+                    data, error = await audio_queue.get()
+                    if error:
+                        raise error
+                    if data is None:
+                        break
+                    await conn.send(json.dumps({
+                        "type": "audio", "text": full, "data": data, "stream": True,
+                    }))
+                await audio_task
+            finally:
+                turn_closed.set()
+        else:
+            wav = await asyncio.to_thread(tts.speak, full)
+            if wav:
+                await conn.send(json.dumps({
+                    "type": "audio", "text": full, "data": base64.b64encode(wav).decode(),
+                }))
+    except Exception as exc:
         print(f"TTS failed: {type(exc).__name__}: {exc}", flush=True)
         await conn.send(json.dumps({"type": "status", "status":
                                     "Voice generation failed; the reply is shown above."}))
-    else:
-        if wav:
-            await conn.send(json.dumps({
-                "type": "audio",
-                "text": full,
-                "data": base64.b64encode(wav).decode(),
-            }))
     if mentions_email(said):
         print(f"turn: email reply {len(full)} chars (content omitted)", flush=True)
     else:
@@ -1470,6 +1526,18 @@ if __name__ == "__main__":
     cfg.setdefault("GEMMA_URL", "http://127.0.0.1:18061")
     cfg.setdefault("INSTRUCTIONS", "You are a friendly voice assistant.")
     cfg["SYSTEM"] = load_system_prompt(cfg)
+    if cfg.get("PLAYFUL_TEASING", "1") == "1":
+        cfg["SYSTEM"] += (
+            "\n\n## Banter with the user\n"
+            "Tease this user more readily when they make a harmless mistake or "
+            "do something silly. Give them one quick, affectionate roast about "
+            "what they just did, then help. A dry callback or a playful 😏 fits. "
+            "For example: ‘You really took the scenic route to that bug. Try this.’ "
+            "Make fun of the choice without insulting their intelligence. "
+            "Use details from the conversation. Treat possible transcription "
+            "errors as the system's mistakes. Be supportive if they are upset "
+            "or dealing with something serious. Answer factual questions directly."
+        )
     profile = load_user_profile(cfg)
     if profile:
         cfg["SYSTEM"] += "\n\n## Current user's profile\n" + profile

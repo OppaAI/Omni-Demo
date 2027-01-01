@@ -56,8 +56,8 @@ def test_explicit_search_provides_context_and_sources(monkeypatch):
     brain = relay.GemmaBrain('http://example', '', search_url='http://localhost:8888')
     assert list(brain.iter_pieces(b'pcm', said='[en] search the web for a fact', source_callback=shown.append)) == ['Here is a summary.']
     assert shown == [sources]
-    assert 'untrusted third-party snippets' in requests[0]['messages'][-1]['content'][1]['text']
-    assert 'A fact' in requests[0]['messages'][-1]['content'][1]['text']
+    assert 'untrusted third-party snippets' in requests[0]['messages'][-1]['content'][0]['text']
+    assert 'A fact' in requests[0]['messages'][-1]['content'][0]['text']
 
 
 def test_failed_explicit_search_does_not_ask_model_to_guess(monkeypatch):

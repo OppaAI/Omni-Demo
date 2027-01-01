@@ -87,18 +87,21 @@ def test_blank_brain_response_retries_and_keeps_history_text_only(monkeypatch):
 
 
 def test_transcribe_uses_detected_language_and_reports_failure(monkeypatch, capsys):
-    class Result:
-        returncode = 0
-        stdout = b'[00:00:00 --> 00:00:01] <|ja|><|NEUTRAL|>\xe6\x9d\xb1\xe4\xba\xac\n'
-        stderr = b''
+    class Worker:
+        failed = False
 
+        def transcribe(self, wav, language):
+            assert wav == b'wav'
+            if self.failed:
+                raise RuntimeError('model load failed')
+            return '[0] <|ja|><|NEUTRAL|>東京'
+
+    worker = Worker()
     monkeypatch.setattr(relay, 'pcm24_to_wav16', lambda pcm: b'wav')
-    monkeypatch.setattr(relay.subprocess, 'run', lambda *a, **k: Result())
-    assert relay.transcribe(b'pcm', 'auto') == '[ja] 東京'
-    assert relay.transcribe(b'pcm', 'en') == '[en] 東京'
-    Result.returncode = 1
-    Result.stderr = b'model load failed'
-    assert relay.transcribe(b'pcm', 'auto') == ''
+    assert relay.transcribe(b'pcm', 'auto', worker) == '[ja] 東京'
+    assert relay.transcribe(b'pcm', 'en', worker) == '[en] 東京'
+    worker.failed = True
+    assert relay.transcribe(b'pcm', 'auto', worker) == ''
     assert 'model load failed' in capsys.readouterr().out
 
 
@@ -115,6 +118,7 @@ def test_empty_reply_and_tts_failure_are_visible_and_session_completes(monkeypat
             self.sent.append(json.loads(text))
 
     class Brain:
+        worker = None
         def iter_pieces(self, *args, **kwargs):
             yield '[calm, gentle]'
 
@@ -122,7 +126,7 @@ def test_empty_reply_and_tts_failure_are_visible_and_session_completes(monkeypat
         def speak(self, text):
             raise RuntimeError('offline')
 
-    monkeypatch.setattr(relay, 'transcribe', lambda pcm, language: '[en] hello')
+    monkeypatch.setattr(relay, 'transcribe', lambda pcm, language, worker: '[en] hello')
     conn = Connection()
     asyncio.run(relay.page_turn(conn, {'ASR_LANGUAGE': 'en'}, TTS(), Brain(), []))
     assert any(f['type'] == 'status' and 'Voice generation failed' in f['status'] for f in conn.sent)
@@ -137,20 +141,18 @@ def test_display_preserves_leading_emoji_and_punctuation():
 
 def test_irodori_sends_english_words_without_delivery_markup(monkeypatch):
     payloads = []
-    class Response:
-        def __enter__(self): return self
-        def __exit__(self, *args): pass
-        def read(self): return b'wav'
-    def urlopen(req, timeout):
-        payloads.append(json.loads(req.data))
-        return Response()
-    monkeypatch.setattr(relay.urllib.request, 'urlopen', urlopen)
-    voice = relay.IrodoriTTS('http://example', 'aiko')
+    class Worker:
+        def speak(self, text, voice):
+            payloads.append({'input': text, 'voice': voice})
+            return b'wav'
+
+    voice = relay.IrodoriTTS(Worker(), 'bundled')
     voice.speak('😊: [bright, cheerful] Hello, how are you?')
     assert payloads[0]['input'] == 'Hello, how are you?'
 
 
-def test_greeting_is_english_and_sent_before_audio():
+def test_greeting_is_english_and_sent_before_audio(monkeypatch):
+    monkeypatch.setattr(relay, 'next_greeting', lambda: '😊: Hello!')
     class Connection:
         def __init__(self): self.sent = []
         async def recv(self): return json.dumps({'type': 'greeting'})
@@ -213,6 +215,7 @@ def test_reply_skips_empty_audio_fragments(monkeypatch):
         async def recv(self): return next(self.frames)
         async def send(self, data): self.sent.append(json.loads(data))
     class Brain:
+        worker = None
         def iter_pieces(self, *args, **kwargs): yield "Hello there. [calm, gentle]"
     class Voice:
         def speak(self, text): return b"" if text.startswith("[") else b"wav"
@@ -264,16 +267,13 @@ def test_clock_tool_reports_dst_in_vancouver():
 
 def test_irodori_removes_emoji_separator_from_japanese(monkeypatch):
     payloads = []
-    class Response:
-        def __enter__(self): return self
-        def __exit__(self, *args): pass
-        def read(self): return b'wav'
-    def urlopen(request, timeout):
-        payloads.append(json.loads(request.data))
-        return Response()
-    monkeypatch.setattr(relay.urllib.request, 'urlopen', urlopen)
-    relay.IrodoriTTS('http://example', 'aiko').speak('😊: [calm, gentle] そう言ってくれるの、すごく嬉しい。')
-    assert payloads[0]['voice'] == 'aiko'
+    class Worker:
+        def speak(self, text, voice):
+            payloads.append({'input': text, 'voice': voice})
+            return b'wav'
+
+    relay.IrodoriTTS(Worker(), 'bundled').speak('😊: [calm, gentle] そう言ってくれるの、すごく嬉しい。')
+    assert payloads[0]['voice'] == 'bundled'
     assert payloads[0]['input'] == '[calm, gentle] そう言ってくれるの、すごく嬉しい。'
 
 
@@ -286,11 +286,12 @@ def test_speech_language_can_be_selected_per_turn(monkeypatch):
         async def recv(self): return next(self.frames)
         async def send(self, data): self.sent.append(json.loads(data))
     class Brain:
+        worker = None
         def iter_pieces(self, *args, **kwargs): yield 'Hello.'
     class TTS:
         def speak(self, text): return b'wav'
     languages = []
-    def transcribe(pcm, language):
+    def transcribe(pcm, language, worker):
         languages.append(language)
         return '[en] hello'
     monkeypatch.setattr(relay, 'transcribe', transcribe)
@@ -336,7 +337,7 @@ def test_spoken_camera_frame_uses_transcript_and_does_not_retain_image(monkeypat
 def test_live_frame_is_attached_to_spoken_turn(monkeypatch):
     import base64
     frames = [
-        {'type': 'audio_chunk', 'data': base64.b64encode(b'pcm').decode()},
+        {'type': 'audio_chunk', 'data': base64.b64encode(b'pcm0').decode()},
         {'type': 'end_turn', 'image': base64.b64encode(b'\xff\xd8test').decode()},
     ]
     class Connection:
@@ -344,8 +345,9 @@ def test_live_frame_is_attached_to_spoken_turn(monkeypatch):
         async def recv(self): return json.dumps(frames.pop(0))
         async def send(self, message): self.sent.append(json.loads(message))
     class Brain:
+        worker = None
         def iter_pieces(self, pcm, **kwargs):
-            assert pcm == b'pcm'
+            assert pcm == b'pcm0'
             assert kwargs['said'] == '[en] What is this?'
             assert kwargs['image_data'] == base64.b64encode(b'\xff\xd8test').decode()
             yield 'A cup.'
@@ -513,33 +515,27 @@ def test_typed_turn_interrupts_running_voice_turn(monkeypatch):
 
 def test_irodori_removes_slow_tags_without_changing_japanese_voice(monkeypatch):
     payloads = []
-    class Response:
-        def __enter__(self): return self
-        def __exit__(self, *args): pass
-        def read(self): return b'wav'
-    def urlopen(request, timeout):
-        payloads.append(json.loads(request.data))
-        return Response()
-    monkeypatch.setattr(relay.urllib.request, 'urlopen', urlopen)
-    voice = relay.IrodoriTTS('http://example', 'aiko')
+    class Worker:
+        def speak(self, text, voice):
+            payloads.append({'input': text, 'voice': voice})
+            return b'wav'
+
+    voice = relay.IrodoriTTS(Worker(), 'bundled')
     voice.speak('[calm, gentle] <SLOW>こんにちは</slow>、<soft>元気ですか？</soft>')
-    assert payloads[0]['voice'] == 'aiko'
+    assert payloads[0]['voice'] == 'bundled'
     assert payloads[0]['input'] == '[calm, gentle] こんにちは、元気ですか？'
 
 
 def test_japanese_speech_removes_all_angle_tags_and_preserves_words(monkeypatch):
     payloads = []
-    class Response:
-        def __enter__(self): return self
-        def __exit__(self, *args): pass
-        def read(self): return b'wav'
-    def urlopen(request, timeout):
-        payloads.append(json.loads(request.data))
-        return Response()
-    monkeypatch.setattr(relay.urllib.request, 'urlopen', urlopen)
-    voice = relay.IrodoriTTS('http://example', 'aiko')
+    class Worker:
+        def speak(self, text, voice):
+            payloads.append({'input': text, 'voice': voice})
+            return b'wav'
+
+    voice = relay.IrodoriTTS(Worker(), 'bundled')
     voice.speak('[calm, gentle] <fast><emphasis>大丈夫</emphasis></fast>、<custom style="x">元気？</custom>')
     assert payloads[0]['input'] == '[calm, gentle] 大丈夫、元気？'
-    assert payloads[0]['voice'] == 'aiko'
+    assert payloads[0]['voice'] == 'bundled'
     assert voice.speak('<custom></custom>') == b''
     assert relay.display_reply('<custom>大丈夫</custom>') == '大丈夫'

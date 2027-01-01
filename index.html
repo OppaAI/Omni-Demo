@@ -406,7 +406,7 @@ function stopPlayback() {
   }
   playChain = Promise.resolve();
 }
-function playWav(data, turn, emotion, caption) {
+function playWav(data, turn, emotion, caption, streamed = false) {
   const current = karaoke;
   playChain = playChain.then(async () => {
     if (turn !== state.turn || !state.live) return;
@@ -419,18 +419,27 @@ function playWav(data, turn, emotion, caption) {
     if (state.worklet) { source.connect(state.worklet, 0, 1); state.worklet.port.postMessage('playback-on'); }
     if (current && current.turn === turn && caption) {
       const chars = Array.from(current.text);
+      const charsPerSecond = /[\u3040-\u30ff\u3400-\u9fff]/.test(current.text) ? 7 : 16;
       const start = state.ctx.currentTime;
       const reveal = () => {
         if (karaoke !== current || turn !== state.turn) return;
         const fraction = Math.min(1, Math.max(0, (state.ctx.currentTime - start) / decoded.duration));
-        setBubbleText(current.bubble, chars.slice(0, Math.ceil(chars.length * fraction)).join(''));
+        const visible = streamed
+          ? Math.min(chars.length, Math.ceil((current.elapsed + fraction * decoded.duration) * charsPerSecond))
+          : Math.ceil(chars.length * fraction);
+        setBubbleText(current.bubble, chars.slice(0, visible).join(''));
         chat.scrollTop = chat.scrollHeight;
         if (fraction < 1) current.timer = requestAnimationFrame(reveal);
       };
       current.timer = requestAnimationFrame(reveal);
     }
     await new Promise(resolve => { source.onended = resolve; source.start(); });
-    if (karaoke === current) finishKaraoke();
+    if (karaoke === current && current) {
+      if (streamed) {
+        cancelAnimationFrame(current.timer);
+        current.elapsed += decoded.duration;
+      } else finishKaraoke();
+    }
     if (state.source === source) {
       state.source = null;
       if (state.worklet) state.worklet.port.postMessage('playback-off');
@@ -456,7 +465,7 @@ function connect() {
     if (f.type === 'sources') { replySources = Array.isArray(f.sources) ? f.sources : []; renderSources(); return; }
     if (f.type === 'transcript') {
       replyEmotion = emotionFor(f.text); setEmotion(replyEmotion);
-      if (!karaoke || karaoke.turn !== f.turn_id) karaoke = {turn: f.turn_id, text: '', bubble: null, audio: false, timer: null};
+      if (!karaoke || karaoke.turn !== f.turn_id) karaoke = {turn: f.turn_id, text: '', bubble: null, audio: false, timer: null, elapsed: 0};
       karaoke.text = f.text || '';
       if (!karaoke.bubble) { streamModel(''); karaoke.bubble = streamingBubble; }
       return;
@@ -468,7 +477,9 @@ function connect() {
       } else if (f.text) streamModel(f.text);
       streamingBubble = null;
       const completedTurn = f.turn_id;
+      const completedCaption = karaoke;
       playChain.then(() => {
+        if (karaoke === completedCaption && completedCaption?.turn === completedTurn) finishKaraoke();
         if (state.live && state.turn === completedTurn) { state.busy = false; state.quietSince = Date.now(); }
       });
       return;
@@ -480,15 +491,16 @@ function connect() {
     }
     if (f.type === 'audio') {
       if (karaoke && karaoke.turn === f.turn_id) karaoke.audio = true;
-      playWav(f.data, f.turn_id, emotionFor(f.text, replyEmotion), f.text);
+      playWav(f.data, f.turn_id, emotionFor(f.text, replyEmotion), f.text, f.stream === true);
     }
   };
   ws.onclose = () => {
     if (state.ws !== ws) return;
+    $('status').textContent = 'Not connected';
     stopConversation(); system('Disconnected.');
   };
   return new Promise((resolve, reject) => {
-    ws.onopen = resolve; ws.onerror = () => reject(new Error('Connection failed'));
+    ws.onopen = () => { $('status').textContent = 'Connected'; resolve(); }; ws.onerror = () => reject(new Error('Connection failed'));
   });
 }
 async function micSetup() {
@@ -506,6 +518,10 @@ async function micSetup() {
   const sink = state.ctx.createGain(); sink.gain.value = 0;
   state.ctx.createMediaStreamSource(state.mic).connect(worklet); worklet.connect(sink); sink.connect(state.ctx.destination);
   state.worklet = worklet;
+  if (state.source) {
+    state.source.connect(worklet, 0, 1);
+    worklet.port.postMessage('playback-on');
+  }
   worklet.port.onmessage = ({data}) => {
     if (!state.live || state.ws?.readyState !== WebSocket.OPEN) return;
     if (data.type === 'speech-start') {
