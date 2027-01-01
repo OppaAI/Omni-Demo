@@ -17,7 +17,9 @@ LLAMA_SERVER="${LLAMA_SERVER:-$BIN/llama/llama-server}"
 LLAMA_DEVICE="${LLAMA_DEVICE:-Vulkan1}"
 OMNIRICE_BIN="${OMNIRICE_BIN:-$HOME/OmniRice.cpp/build-native/bin/omnirice}"
 OMNIRICE_DEVICE="${OMNIRICE_DEVICE:-CUDA0}"
-OMNIRICE_BUNDLE="${OMNIRICE_BUNDLE:-$ROOT/model/omnirice-0.1-e4b-i1-q4_k_m.gguf}"
+# By default, load the bundle from Omni Demo's own model/ directory.
+OMNIRICE_MODEL_DIR="$ROOT/model"
+OMNIRICE_BUNDLE="${OMNIRICE_BUNDLE:-$OMNIRICE_MODEL_DIR/omnirice-0.1-e4b-i1-q4_k_m.gguf}"
 EMBED_DIR="$MODELS/voyage-4-nano"
 PORT="${PORT:-8092}"
 
