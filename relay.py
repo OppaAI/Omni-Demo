@@ -1086,7 +1086,7 @@ async def page_turn(conn, config, tts, brain, history) -> None:
     else:
         if language not in {"auto", "en", "ja", "zh", "yue", "ko"}:
             language = "auto"
-        said = await asyncio.to_thread(transcribe, bytes(buf), language)
+        said = await asyncio.to_thread(transcribe, bytes(buf), language, brain.worker)
         heard = said_display(said)
         print(f"turn: ASR language={language}, detected={said[:5] if said else 'none'}", flush=True)
         await conn.send(json.dumps({"type": "heard", "text": heard or "(couldn't transcribe)"}))
