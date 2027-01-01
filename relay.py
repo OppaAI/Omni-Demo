@@ -544,6 +544,24 @@ class GemmaBrain:
                 self._save_q.put((said, final))
             yield final
             return
+        # Route direct current-weather questions to Open-Meteo without relying
+        # on the model to initiate a tool call. Explicit web searches retain
+        # their normal search behavior, and future forecasts are not current weather.
+        if (not proactive and not email_intent and not explicit_web_query(said_text)
+                and re.search(r"\b(?:weather|temperature|forecast)\b", said_text, re.I)
+                and not re.search(r"\b(?:tomorrow|tomorow|next|weekend|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b", said_text, re.I)):
+            city_match = re.search(r"\b(?:in|for|of)\s+([A-Za-z][A-Za-z .'-]*?)(?=\s+(?:today|right now|currently|now|please)\b|[?.!,]|$)", said_text, re.I)
+            city = city_match.group(1).strip() if city_match else "Vancouver"
+            result = run_tool("get_weather", {"city": city})
+            final = ("Sorry, I couldn't get the current weather." if result.startswith("error:")
+                     else "Current weather: " + result + ".")
+            history.extend([{"role": "user", "content": said_text},
+                            {"role": "assistant", "content": final}])
+            del history[:-14]
+            if save_memory and self.memory is not None:
+                self._save_q.put((said, final))
+            yield final
+            return
         web_context = ""
         query = (explicit_web_query(said_text) or accepted_request) if not email_intent and not proactive else ""
         search_sources = []
