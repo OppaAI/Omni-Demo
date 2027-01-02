@@ -386,7 +386,7 @@ class OmniRiceWorker:
         if voice_ref:
             self.command.extend(["--voice-ref", voice_ref])
         self.process = None
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
 
     def start(self) -> None:
         if self.process is not None and self.process.poll() is None:
@@ -428,6 +428,15 @@ class OmniRiceWorker:
         response = self.request({"op": "asr", "audio": base64.b64encode(wav16).decode(),
                                  "language": language})
         return response.get("raw", "")
+
+    def try_transcribe_preview(self, pcm24: bytes, language: str) -> str:
+        """Best-effort preview; never queue behind speech or model work."""
+        if not self.lock.acquire(blocking=False):
+            return ""
+        try:
+            return transcribe(pcm24, language, self)
+        finally:
+            self.lock.release()
 
     def speak(self, text: str, voice: str = "bundled") -> bytes:
         response = self.request({"op": "tts", "text": text, "voice": voice})
@@ -1087,6 +1096,16 @@ async def page_turn(conn, config, tts, brain, history) -> None:
     live_image = False
     proactive = False
     typed_text = None
+    preview_task = None
+    preview_at = 0
+    preview_open = True
+    turn_task = asyncio.current_task()
+
+    async def preview(snapshot, language):
+        result = await asyncio.to_thread(brain.worker.try_transcribe_preview, snapshot, language)
+        if preview_open and result and not turn_task.done() and not turn_task.cancelling():
+            await conn.send(json.dumps({"type": "heard_partial", "text": said_display(result)}))
+
     while True:
         frame = json.loads(await conn.recv())
         ftype = frame.get("type")
@@ -1160,7 +1179,15 @@ async def page_turn(conn, config, tts, brain, history) -> None:
                     {"type": "status", "status": "Recording limit reached."}))
                 continue
             buf.extend(chunk)
+            # Re-run bounded whole-buffer ASR, at most once per two seconds of
+            # new speech. Previews never feed the model, tools, or history.
+            if (isinstance(getattr(brain, "worker", None), OmniRiceWorker)
+                    and len(buf) - preview_at >= 2 * MIC_RATE * 2
+                    and (preview_task is None or preview_task.done())):
+                preview_at = len(buf)
+                preview_task = asyncio.create_task(preview(bytes(buf), selected_language or "auto"))
         elif ftype == "end_turn":
+            preview_open = False
             data = frame.get("image")
             if data is not None:
                 try:

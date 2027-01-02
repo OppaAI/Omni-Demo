@@ -106,7 +106,7 @@ attempts detection. The selector does not alter the transcript or `.env`.
 The terminal reports the configured and detected language for each turn without
 logging the transcript. SenseVoice runs in the persistent OmniRice worker.
 
-After Aiko bows, the demo starts the conversation automatically, requests microphone permission, and greets you. If the browser blocks automatic audio, click the microphone icon (**Enable microphone and sound**) and grant permission. A microphone control appears while she is listening. Pause for about 2.5 seconds to send a turn. Speaking during
+After Aiko bows, the demo starts the conversation automatically, requests microphone permission, and greets you. If the browser blocks automatic audio, click the microphone icon (**Enable microphone and sound**) and grant permission. A microphone control appears while she is listening. Pause for about 1.5 seconds to send a turn. During longer utterances, tentative transcript previews may appear when the worker is available. These previews can change and are not sent to the model or tools; Aiko transcribes the completed turn again before responding. Preview recognition shares the worker, so it can occasionally delay the final transcript. Speaking during
 a reply stops its playback and starts a new turn. Click the microphone icon to mute voice input; click it again to resume. The browser is asked to enable echo cancellation,
 noise suppression and automatic gain control; actual support depends on your
 browser and audio device. Headphones can reduce false interruptions from speakers.

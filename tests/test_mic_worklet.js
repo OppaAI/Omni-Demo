@@ -11,7 +11,7 @@ for (const rate of [24000,44100,48000]) {
  for(let i=0;i<Math.ceil(rate*0.15/128);i++)w.process([[new Float32Array(128).fill(0.1)]]);
  for(let i=0;i<Math.ceil(rate*0.45/128);i++)w.process([[new Float32Array(128)]]);
  assert(!events.some(e=>e.type==='stopped'), 'speaking resets the pause timer');
- for(let i=0;i<Math.ceil(rate*0.8/128);i++)w.process([[new Float32Array(128)]]);
+ for(let i=0;i<Math.ceil(rate*1.1/128);i++)w.process([[new Float32Array(128)]]);
  assert(events.some(e=>e.type==='audio')); assert(events.some(e=>e.type==='stopped'));
  w.port.onmessage({data:'auto-off'});events=[];
  for(let i=0;i<100;i++)w.process([[new Float32Array(128).fill(0.1)]]);

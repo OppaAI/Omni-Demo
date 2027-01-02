@@ -8,6 +8,70 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import relay
 
 
+def test_partial_transcript_is_not_used_as_an_instruction(monkeypatch):
+    import base64
+
+    async def run():
+        class Connection:
+            def __init__(self):
+                self.incoming = asyncio.Queue()
+                self.sent = []
+                self.preview = asyncio.Event()
+            async def recv(self):
+                return await self.incoming.get()
+            async def send(self, text):
+                frame = json.loads(text)
+                self.sent.append(frame)
+                if frame['type'] == 'heard_partial':
+                    self.preview.set()
+
+        worker = object.__new__(relay.OmniRiceWorker)
+        worker.try_transcribe_preview = lambda pcm, language: '[en] send it'
+        seen = []
+        class Brain:
+            def iter_pieces(self, pcm, **kwargs):
+                seen.append(kwargs['said'])
+                yield 'Okay.'
+        brain = Brain()
+        brain.worker = worker
+        class TTS:
+            def speak(self, text): return b''
+
+        monkeypatch.setattr(relay, 'transcribe', lambda *args: '[en] do not send it')
+        conn = Connection()
+        task = asyncio.create_task(relay.page_turn(conn, {}, TTS(), brain, []))
+        await conn.incoming.put(json.dumps({'type': 'audio_chunk', 'data': base64.b64encode(b'\0' * (4 * relay.MIC_RATE)).decode()}))
+        await asyncio.wait_for(conn.preview.wait(), 2)
+        assert not seen
+        await conn.incoming.put(json.dumps({'type': 'end_turn'}))
+        await asyncio.wait_for(task, 2)
+        assert seen == ['[en] do not send it']
+        assert [f['text'] for f in conn.sent if f['type'] == 'heard_partial'] == ['send it']
+        assert [f['text'] for f in conn.sent if f['type'] == 'heard'] == ['do not send it']
+
+    asyncio.run(run())
+
+
+def test_preview_skips_busy_worker():
+    import threading
+    worker = object.__new__(relay.OmniRiceWorker)
+    worker.lock = threading.RLock()
+    acquired = threading.Event()
+    release = threading.Event()
+    def hold_lock():
+        with worker.lock:
+            acquired.set()
+            release.wait(2)
+    thread = threading.Thread(target=hold_lock)
+    thread.start()
+    assert acquired.wait(2)
+    try:
+        assert worker.try_transcribe_preview(b'00', 'en') == ''
+    finally:
+        release.set()
+        thread.join()
+
+
 def test_conversation_history_is_per_connection(monkeypatch):
     seen = {}
 

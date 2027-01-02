@@ -484,6 +484,10 @@ function connect() {
       });
       return;
     }
+    if (f.type === 'heard_partial') {
+      if (currentUserBubble) setBubbleText(currentUserBubble, f.text + ' …');
+      return;
+    }
     if (f.type === 'heard') {
       if (currentUserBubble) setBubbleText(currentUserBubble, f.text);
       if (vrm && isGoodbye(f.text)) waveT = 0;
