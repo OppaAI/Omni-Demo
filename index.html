@@ -523,6 +523,7 @@ async function micSetup() {
   state.ctx.createMediaStreamSource(state.mic).connect(worklet); worklet.connect(sink); sink.connect(state.ctx.destination);
   state.worklet = worklet;
   if (new URLSearchParams(location.search).has('micDebug')) worklet.port.postMessage('diagnostics-on');
+  if (new URLSearchParams(location.search).has('echoFilter')) worklet.port.postMessage('echo-filter-on');
   if (state.source) {
     state.source.connect(worklet, 0, 1);
     worklet.port.postMessage('playback-on');

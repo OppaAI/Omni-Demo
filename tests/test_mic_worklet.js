@@ -22,7 +22,7 @@ for (const rate of [24000,44100,48000]) {
  let P, events=[], seed=1;
  class Base { constructor(){this.port={postMessage:m=>events.push(m)}} }
  vm.runInNewContext(fs.readFileSync('mic-worklet.js','utf8'),{AudioWorkletProcessor:Base,sampleRate:24000,registerProcessor:(_,p)=>P=p,Int16Array,Float32Array,Math});
- const w=new P(); w.port.onmessage({data:'auto-on'}); w.port.onmessage({data:'playback-on'});
+ const w=new P(); w.port.onmessage({data:'echo-filter-on'}); w.port.onmessage({data:'auto-on'}); w.port.onmessage({data:'playback-on'});
  let history=new Float32Array(7);
  for(let block=0;block<50;block++) {
   const ref=new Float32Array(128), mic=new Float32Array(128);

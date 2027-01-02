@@ -110,6 +110,8 @@ After Aiko bows, the demo starts the conversation automatically, requests microp
 a reply stops its playback and starts a new turn. Click the microphone icon to mute voice input; click it again to resume. The browser is asked to enable echo cancellation,
 noise suppression and automatic gain control; actual support depends on your
 browser and audio device. Headphones can reduce false interruptions from speakers.
+For speaker setups with persistent echo, add `?echoFilter` to the page URL to enable
+the additional experimental echo filter; it may also suppress spoken interruptions.
 The simple level-based speech detector can be affected by background noise.
 Reload the page after updating the app so the browser loads the new worklet.
 Type in **Message Aiko** and press Enter or Send to chat without speech recognition. Typed messages share the conversation history and interrupt an ongoing reply. The microphone can be muted while you type; if the camera is on, a current frame is also shared with each typed message.

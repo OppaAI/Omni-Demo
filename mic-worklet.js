@@ -12,6 +12,7 @@ class MicProcessor extends AudioWorkletProcessor {
     this.echoPhase = 0;
     this.echoHoldSamples = 0;
     this.diagnostics = false;
+    this.echoFilter = false;
     this.diagSamples = this.diagPeak = this.diagLoud = this.diagSuppressed = 0;
     this.pre = [];
     this.voiceSamples = 0;
@@ -21,6 +22,7 @@ class MicProcessor extends AudioWorkletProcessor {
     this.weight = 0;
     this.port.onmessage = ({data}) => {
       if (data === 'diagnostics-on') { this.diagnostics = true; }
+      else if (data === 'echo-filter-on') { this.echoFilter = true; }
       else if (data === 'playback-on') {
         this.playback = true;
         this.echoTailSamples = 0;
@@ -69,7 +71,7 @@ class MicProcessor extends AudioWorkletProcessor {
       const initiallyLoud = loud;
       // The browser performs AEC. Suppress detector starts that still resemble
       // delayed speaker playback, while retaining independent microphone speech.
-      if (loud && !this.recording && (this.playback || this.echoTailSamples > 0)) {
+      if (this.echoFilter && loud && !this.recording && (this.playback || this.echoTailSamples > 0)) {
         let micEnergy = 0, micPeak = 0;
         for (let i = 0; i < channel.length; i += 4) {
           const power = channel[i] * channel[i];
