@@ -982,6 +982,36 @@ class GemmaBrain:
 # her voice (Irodori-TTS v5 via speech.cpp)
 
 
+def speech_sentences(text: str) -> list[str]:
+    """Split on sentence boundaries outside voice-direction and markup tags."""
+    # Keep paired voice markup intact across sentence boundaries.
+    if re.search(r"<\s*/?\s*[A-Za-z]", text):
+        return [text] if text.strip() else []
+    parts, start, bracket, tag = [], 0, False, False
+    for i, char in enumerate(text):
+        if char == '[' and not tag:
+            bracket = True
+        elif char == ']' and bracket:
+            bracket = False
+        elif char == '<' and not bracket:
+            tag = True
+        elif char == '>' and tag:
+            tag = False
+        if bracket or tag or char not in '.!?。！？':
+            continue
+        next_char = text[i + 1:i + 2]
+        if char in '.!?' and next_char and not next_char.isspace():
+            continue
+        segment = text[start:i + 1].strip()
+        if segment:
+            parts.append(segment)
+        start = i + 1
+    remainder = text[start:].strip()
+    if remainder:
+        parts.append(remainder)
+    return parts
+
+
 class IrodoriTTS:
     """Irodori-TTS embedded in the OmniRice worker."""
 
@@ -1306,7 +1336,10 @@ async def page_turn(conn, config, tts, brain, history) -> None:
 
             def synthesize():
                 try:
-                    tts.stream_speech(full, publish)
+                    for sentence in speech_sentences(full):
+                        if turn_closed.is_set():
+                            break
+                        tts.stream_speech(sentence, publish)
                 except Exception as exc:
                     publish(None, exc)
                 else:
