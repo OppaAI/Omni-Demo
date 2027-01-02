@@ -397,7 +397,8 @@ class OmniRiceWorker:
             text=True, bufsize=1)
         atexit.register(self.close)
         response = self.request({"op": "health"})
-        if (response.get("status") != "ok" or response.get("sensevoice") != "ok"
+        expected_asr = 'external' if '--no-sensevoice' in self.command else 'ok'
+        if (response.get("status") != "ok" or response.get("sensevoice") != expected_asr
                 or response.get("irodori") != "ok"):
             raise RuntimeError(f"OmniRice worker needs Gemma, SenseVoice, and Irodori enabled: {response}")
 
@@ -1640,21 +1641,27 @@ async def main(host: str, port: int, config: dict) -> None:
         email_bridge=email_bridge,
         worker=worker,
     )
-    await asyncio.to_thread(brain.init)
+    separate = None
     if config.get('SEPARATE_ASR', '0').lower() in ('1', 'true', 'yes', 'on'):
+        no_asr_bin = Path(config.get('OMNIRICE_NO_ASR_BIN', str(ROOT / 'build/omnirice-no-asr/omnirice')))
         separate = SeparateASRWorker(
             worker.command[worker.command.index('-m') + 1],
             config.get('ASR_BUNDLE_BRIDGE', str(ROOT / 'build/libaiko-asr-bundle.so')),
             config.get('ASR_RUNTIME', str(Path.home() / 'OmniRice.cpp/build-native/lib/libomnirice-sensevoice.so')),
             int(config.get('OMNIRICE_THREADS', '4')))
         try:
+            if not no_asr_bin.is_file():
+                raise RuntimeError('No-ASR OmniRice build missing; run bash build-omnirice-no-asr.sh')
             await asyncio.to_thread(separate.start)
         except Exception as exc:
             separate.close()
             print(f'separate ASR unavailable; using shared worker: {exc}', flush=True)
         else:
             brain.asr_worker = separate
+            worker.command[0] = str(no_asr_bin)
+            worker.command.append('--no-sensevoice')
             print('separate ASR worker ready', flush=True)
+    await asyncio.to_thread(brain.init)
     print(f"brain ready ({type(brain).__name__})", flush=True)
     origins = [f"http://localhost:{port}", f"http://127.0.0.1:{port}"]
     print(f"Open http://localhost:{port}", flush=True)

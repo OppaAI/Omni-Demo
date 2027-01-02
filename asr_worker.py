@@ -52,7 +52,8 @@ def main():
                     raw = ctypes.string_at(result).decode('utf-8')
                 finally:
                     runtime.omnirice_sensevoice_result_free(result)
-                response = {'raw': raw}
+                # Match the main OmniRice worker's segment-prefixed protocol.
+                response = {'raw': '[0] ' + raw}
             except Exception as exc:
                 response = {'error': str(exc)}
             print(json.dumps(response, ensure_ascii=False), flush=True)
