@@ -35,4 +35,17 @@ for (const rate of [24000,44100,48000]) {
  for(let block=0;block<30;block++) w.process([[new Float32Array(128).fill(0.1)],[new Float32Array(128)]]);
  assert(events.some(e=>e.type==='speech-start'), 'independent speech can interrupt playback');
 }
+// Short streamed playback chunks must not reset an ongoing voice onset or turn.
+{
+ let P, events=[];
+ class Base { constructor(){this.port={postMessage:m=>events.push(m)}} }
+ vm.runInNewContext(fs.readFileSync('mic-worklet.js','utf8'),{AudioWorkletProcessor:Base,sampleRate:24000,registerProcessor:(_,p)=>P=p,Int16Array,Math});
+ const w=new P(); w.port.onmessage({data:'auto-on'});
+ for(let block=0;block<50;block++) {
+  if(block%10===0) { w.port.onmessage({data:'playback-off'}); w.port.onmessage({data:'playback-on'}); }
+  w.process([[new Float32Array(128).fill(0.1)],[new Float32Array(128)]]);
+ }
+ assert.equal(events.filter(e=>e.type==='speech-start').length,1, 'playback chunks must not reset barge-in');
+ assert(events.some(e=>e.type==='audio'), 'barge-in audio must continue across playback transitions');
+}
 console.log('VAD start, pause, and microphone-off checks passed');

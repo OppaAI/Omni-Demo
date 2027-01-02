@@ -9,6 +9,8 @@ class MicProcessor extends AudioWorkletProcessor {
     this.reference = new Float32Array(Math.ceil(sampleRate * 0.35) + 512);
     this.referencePos = 0;
     this.referenceCount = 0;
+    this.echoPhase = 0;
+    this.echoHoldSamples = 0;
     this.pre = [];
     this.voiceSamples = 0;
     this.quietSamples = 0;
@@ -19,13 +21,9 @@ class MicProcessor extends AudioWorkletProcessor {
       if (data === 'playback-on') {
         this.playback = true;
         this.echoTailSamples = 0;
-        this.recording = false;
-        this.samples = []; this.pre = [];
-        this.sum = this.weight = this.voiceSamples = this.quietSamples = 0;
       } else if (data === 'playback-off') {
         this.playback = false;
         this.echoTailSamples = Math.ceil(sampleRate * 0.5);
-        this.pre = []; this.voiceSamples = this.quietSamples = 0;
       } else if (data === 'auto-on') { this.auto = true; this.pre = []; this.voiceSamples = this.quietSamples = 0; }
       else if (data === 'auto-off') { this.auto = false; this.recording = false; this.samples = []; this.pre = []; }
       else if (data === 'start') {
@@ -71,9 +69,9 @@ class MicProcessor extends AudioWorkletProcessor {
         for (let i = 0; i < channel.length; i += 4) micEnergy += channel[i] * channel[i];
         let best = 0;
         const maxDelay = Math.min(this.referenceCount - channel.length, Math.floor(sampleRate * 0.3));
-        // Search every sample: a coarse delay grid can miss speech echoes when
-        // the actual acoustic delay falls between two candidate offsets.
-        for (let delay = 0; delay <= maxDelay; delay++) {
+        // Spread the full sample-resolution search over four audio blocks to
+        // keep the audio thread responsive at native device sample rates.
+        for (let delay = this.echoPhase; delay <= maxDelay; delay += 4) {
           let dot = 0, refEnergy = 0;
           let base = (this.referencePos - channel.length - delay + this.reference.length) % this.reference.length;
           for (let i = 0; i < channel.length; i += 4) {
@@ -82,8 +80,12 @@ class MicProcessor extends AudioWorkletProcessor {
           }
           if (refEnergy > 1e-7 && micEnergy > 1e-7)
             best = Math.max(best, Math.abs(dot) / Math.sqrt(refEnergy * micEnergy));
+          if (best > 0.85) break;
         }
-        if (best > 0.85) loud = false;
+        this.echoPhase = (this.echoPhase + 1) % 4;
+        if (best > 0.85) this.echoHoldSamples = Math.ceil(sampleRate * 0.03);
+        else this.echoHoldSamples = Math.max(0, this.echoHoldSamples - channel.length);
+        if (this.echoHoldSamples > 0) loud = false;
       }
       if (!this.recording) {
         this.pre.push(...channel);
