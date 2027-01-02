@@ -70,20 +70,27 @@ class MicProcessor extends AudioWorkletProcessor {
       // The browser performs AEC. Suppress detector starts that still resemble
       // delayed speaker playback, while retaining independent microphone speech.
       if (loud && !this.recording && (this.playback || this.echoTailSamples > 0)) {
-        let micEnergy = 0;
-        for (let i = 0; i < channel.length; i += 4) micEnergy += channel[i] * channel[i];
+        let micEnergy = 0, micPeak = 0;
+        for (let i = 0; i < channel.length; i += 4) {
+          const power = channel[i] * channel[i];
+          micEnergy += power; micPeak = Math.max(micPeak, power);
+        }
         let best = 0;
         const maxDelay = Math.min(this.referenceCount - channel.length, Math.floor(sampleRate * 0.3));
         // Spread the full sample-resolution search over four audio blocks to
         // keep the audio thread responsive at native device sample rates.
         for (let delay = this.echoPhase; delay <= maxDelay; delay += 4) {
-          let dot = 0, refEnergy = 0;
+          let dot = 0, refEnergy = 0, refPeak = 0;
           let base = (this.referencePos - channel.length - delay + this.reference.length) % this.reference.length;
           for (let i = 0; i < channel.length; i += 4) {
             const x = this.reference[(base + i) % this.reference.length];
-            dot += channel[i] * x; refEnergy += x * x;
+            const power = x * x;
+            dot += channel[i] * x; refEnergy += power; refPeak = Math.max(refPeak, power);
           }
-          if (refEnergy > 1e-7 && micEnergy > 1e-7)
+          // A sparse window can produce a perfect correlation from a single
+          // sample, even when the microphone contains unrelated speech.
+          if (refEnergy > 1e-7 && micEnergy > 1e-7 &&
+              refPeak < refEnergy * 0.3 && micPeak < micEnergy * 0.3)
             best = Math.max(best, Math.abs(dot) / Math.sqrt(refEnergy * micEnergy));
           if (best > 0.85) break;
         }
