@@ -401,7 +401,9 @@ class OmniRiceWorker:
             raise RuntimeError(f"OmniRice worker needs Gemma, SenseVoice, and Irodori enabled: {response}")
 
     def request(self, body: dict, on_audio=None) -> dict:
+        queued_at = time.monotonic()
         with self.lock:
+            acquired_at = time.monotonic()
             if self.process is None or self.process.poll() is not None:
                 raise RuntimeError("OmniRice worker is not running")
             assert self.process.stdin is not None and self.process.stdout is not None
@@ -417,6 +419,9 @@ class OmniRiceWorker:
                 if on_audio is not None and result.get("event") == "audio":
                     on_audio(result["audio"])
                 else:
+                    operation = body.get("op", "chat")
+                    print(f"worker timing: {operation} wait={acquired_at - queued_at:.2f}s "
+                          f"run={time.monotonic() - acquired_at:.2f}s", flush=True)
                     return result
 
     def chat(self, body: dict) -> dict:
@@ -1100,6 +1105,7 @@ async def page_turn(conn, config, tts, brain, history) -> None:
     preview_at = 0
     preview_open = True
     turn_task = asyncio.current_task()
+    finished_speaking_at = None
 
     async def preview(snapshot, language):
         try:
@@ -1190,6 +1196,7 @@ async def page_turn(conn, config, tts, brain, history) -> None:
                 preview_at = len(buf)
                 preview_task = asyncio.create_task(preview(bytes(buf), selected_language or "auto"))
         elif ftype == "end_turn":
+            finished_speaking_at = time.monotonic()
             preview_open = False
             data = frame.get("image")
             if data is not None:
@@ -1258,6 +1265,7 @@ async def page_turn(conn, config, tts, brain, history) -> None:
         finally:
             loop.call_soon_threadsafe(piece_q.put_nowait, ("done", None))
 
+    brain_started_at = time.monotonic()
     threading.Thread(target=producer, daemon=True).start()
 
     # Buffer the whole reply before speaking: tool rounds (and the
@@ -1280,11 +1288,14 @@ async def page_turn(conn, config, tts, brain, history) -> None:
         if shown:
             await conn.send(json.dumps({"type": "transcript", "text": shown}))
     full = full.strip()
+    print(f"turn timing: response preparation={time.monotonic() - brain_started_at:.2f}s", flush=True)
     full_display = display_reply(full)
     if not full_display:
         full = full_display = "Sorry, I couldn't respond. Please try again."
         await conn.send(json.dumps({"type": "transcript", "text": full_display}))
     try:
+        tts_started_at = time.monotonic()
+        first_audio = True
         if isinstance(tts, IrodoriTTS):
             audio_queue = asyncio.Queue()
             turn_closed = threading.Event()
@@ -1310,6 +1321,11 @@ async def page_turn(conn, config, tts, brain, history) -> None:
                         raise error
                     if data is None:
                         break
+                    if first_audio:
+                        elapsed = time.monotonic()
+                        print(f"turn timing: first audio synthesis={elapsed - tts_started_at:.2f}s" +
+                              (f" since end_turn={elapsed - finished_speaking_at:.2f}s" if finished_speaking_at else ""), flush=True)
+                        first_audio = False
                     await conn.send(json.dumps({
                         "type": "audio", "text": full, "data": data, "stream": True,
                     }))
@@ -1319,6 +1335,9 @@ async def page_turn(conn, config, tts, brain, history) -> None:
         else:
             wav = await asyncio.to_thread(tts.speak, full)
             if wav:
+                elapsed = time.monotonic()
+                print(f"turn timing: first audio synthesis={elapsed - tts_started_at:.2f}s" +
+                      (f" since end_turn={elapsed - finished_speaking_at:.2f}s" if finished_speaking_at else ""), flush=True)
                 await conn.send(json.dumps({
                     "type": "audio", "text": full, "data": base64.b64encode(wav).decode(),
                 }))

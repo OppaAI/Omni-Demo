@@ -30,13 +30,13 @@
   .model .who { color: #d9b8ff; }
   .model .txt { color: #f0e6ff; }
   .sys { color: #9b8fb5; font-size: 12px; }
-  #controls { padding: 10px 14px; display: flex; gap: 8px; }
+  #controls { padding: 10px 14px; display: flex; flex-wrap: wrap; gap: 8px; }
   #text-form { display: flex; gap: 8px; padding: 0 14px; }
   #text-input { min-width: 0; flex: 1; color: #e8e3f0; background: #201630;
     border: 1px solid #4a3670; border-radius: 8px; padding: 9px 10px; font: inherit; }
   #text-form button { padding: 8px 12px; }
   #text-input:focus-visible, #text-form button:focus-visible { outline: 2px solid #e8b8f0; outline-offset: 2px; }
-  #speech-language { max-width: 105px; background: #2a1d45; color: #e8e3f0;
+  #speech-language, #speech-pause { max-width: 105px; background: #2a1d45; color: #e8e3f0;
     border: 1px solid #4a3670; border-radius: 8px; padding: 8px; }
   button { background: #2a1d45; color: #e8e3f0; border: 1px solid #4a3670;
     border-radius: 8px; padding: 10px 14px; cursor: pointer; }
@@ -46,7 +46,7 @@
   #controls button svg { width: 22px; height: 22px; fill: none; stroke: currentColor;
     stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
   #controls button[aria-pressed="true"] { background: #6b1f4d; border-color: #b03a7c; }
-  #controls button:focus-visible, #speech-language:focus-visible { outline: 2px solid #e8b8f0; outline-offset: 2px; }
+  #controls button:focus-visible, #speech-language:focus-visible, #speech-pause:focus-visible { outline: 2px solid #e8b8f0; outline-offset: 2px; }
   #controls button .off-mark { display: none; }
   #controls button[aria-pressed="false"] .off-mark { display: block; }
   #microphone { user-select: none; touch-action: none; }
@@ -90,6 +90,12 @@
       <option value="auto">Auto</option>
       <option value="en">English</option>
       <option value="ja">日本語</option>
+    </select>
+    <select id="speech-pause" aria-label="Pause before sending speech" title="Pause before sending speech">
+      <option value="1.5">Pause 1.5s</option>
+      <option value="2.5" selected>Pause 2.5s</option>
+      <option value="4">Pause 4s</option>
+      <option value="6">Pause 6s</option>
     </select>
   </div>
 </div>
@@ -522,6 +528,7 @@ async function micSetup() {
   const sink = state.ctx.createGain(); sink.gain.value = 0;
   state.ctx.createMediaStreamSource(state.mic).connect(worklet); worklet.connect(sink); sink.connect(state.ctx.destination);
   state.worklet = worklet;
+  worklet.port.postMessage({type: 'pause-seconds', value: Number($('speech-pause').value)});
   if (new URLSearchParams(location.search).has('micDebug')) worklet.port.postMessage('diagnostics-on');
   if (new URLSearchParams(location.search).has('echoFilter')) worklet.port.postMessage('echo-filter-on');
   if (state.source) {
@@ -570,6 +577,9 @@ $('text-form').addEventListener('submit', async event => {
   } catch (e) { system('Message not sent: ' + (e.message || e)); }
 });
 const microphoneButton = $('microphone');
+$('speech-pause').addEventListener('change', () => {
+  state.worklet?.port.postMessage({type: 'pause-seconds', value: Number($('speech-pause').value)});
+});
 const proactiveButton = $('proactive');
 proactiveButton.addEventListener('click', () => {
   state.proactive = !state.proactive;

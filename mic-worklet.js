@@ -17,11 +17,13 @@ class MicProcessor extends AudioWorkletProcessor {
     this.pre = [];
     this.voiceSamples = 0;
     this.quietSamples = 0;
+    this.pauseSeconds = 2.5;
     this.samples = [];
     this.sum = 0;
     this.weight = 0;
     this.port.onmessage = ({data}) => {
-      if (data === 'diagnostics-on') { this.diagnostics = true; }
+      if (data && data.type === 'pause-seconds' && Number.isFinite(data.value) && data.value >= 0.5 && data.value <= 10) { this.pauseSeconds = data.value; }
+      else if (data === 'diagnostics-on') { this.diagnostics = true; }
       else if (data === 'echo-filter-on') { this.echoFilter = true; }
       else if (data === 'playback-on') {
         this.playback = true;
@@ -127,7 +129,7 @@ class MicProcessor extends AudioWorkletProcessor {
       }
       this.quietSamples = loud ? 0 : this.quietSamples + channel.length;
       this.convert(channel);
-      if (this.quietSamples >= sampleRate * 1.5) {
+      if (this.quietSamples >= sampleRate * this.pauseSeconds) {
         this.recording = false;
         if (this.weight) this.samples.push(this.sum / this.weight);
         this.flush();
