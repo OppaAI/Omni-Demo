@@ -522,11 +522,13 @@ async function micSetup() {
   const sink = state.ctx.createGain(); sink.gain.value = 0;
   state.ctx.createMediaStreamSource(state.mic).connect(worklet); worklet.connect(sink); sink.connect(state.ctx.destination);
   state.worklet = worklet;
+  if (new URLSearchParams(location.search).has('micDebug')) worklet.port.postMessage('diagnostics-on');
   if (state.source) {
     state.source.connect(worklet, 0, 1);
     worklet.port.postMessage('playback-on');
   }
   worklet.port.onmessage = ({data}) => {
+    if (data.type === 'mic-diagnostics') { console.log('Microphone diagnostics:', data); return; }
     if (!state.live || state.ws?.readyState !== WebSocket.OPEN) return;
     if (data.type === 'speech-start') {
       state.busy = true; state.proactiveArmed = true;

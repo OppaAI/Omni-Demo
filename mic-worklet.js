@@ -11,6 +11,8 @@ class MicProcessor extends AudioWorkletProcessor {
     this.referenceCount = 0;
     this.echoPhase = 0;
     this.echoHoldSamples = 0;
+    this.diagnostics = false;
+    this.diagSamples = this.diagPeak = this.diagLoud = this.diagSuppressed = 0;
     this.pre = [];
     this.voiceSamples = 0;
     this.quietSamples = 0;
@@ -18,7 +20,8 @@ class MicProcessor extends AudioWorkletProcessor {
     this.sum = 0;
     this.weight = 0;
     this.port.onmessage = ({data}) => {
-      if (data === 'playback-on') {
+      if (data === 'diagnostics-on') { this.diagnostics = true; }
+      else if (data === 'playback-on') {
         this.playback = true;
         this.echoTailSamples = 0;
       } else if (data === 'playback-off') {
@@ -61,7 +64,9 @@ class MicProcessor extends AudioWorkletProcessor {
     if (this.auto) {
       let energy = 0;
       for (const x of channel) energy += x * x;
-      let loud = Math.sqrt(energy / channel.length) > 0.025;
+      const rms = Math.sqrt(energy / channel.length);
+      let loud = rms > 0.025;
+      const initiallyLoud = loud;
       // The browser performs AEC. Suppress detector starts that still resemble
       // delayed speaker playback, while retaining independent microphone speech.
       if (loud && !this.recording && (this.playback || this.echoTailSamples > 0)) {
@@ -86,6 +91,18 @@ class MicProcessor extends AudioWorkletProcessor {
         if (best > 0.85) this.echoHoldSamples = Math.ceil(sampleRate * 0.03);
         else this.echoHoldSamples = Math.max(0, this.echoHoldSamples - channel.length);
         if (this.echoHoldSamples > 0) loud = false;
+      }
+      if (this.diagnostics) {
+        this.diagSamples += channel.length;
+        this.diagPeak = Math.max(this.diagPeak, rms);
+        if (initiallyLoud) this.diagLoud++;
+        if (initiallyLoud && !loud) this.diagSuppressed++;
+        if (this.diagSamples >= sampleRate) {
+          this.port.postMessage({type: 'mic-diagnostics', peakRms: this.diagPeak,
+            loudBlocks: this.diagLoud, suppressedBlocks: this.diagSuppressed,
+            playback: this.playback, recording: this.recording});
+          this.diagSamples = this.diagPeak = this.diagLoud = this.diagSuppressed = 0;
+        }
       }
       if (!this.recording) {
         this.pre.push(...channel);
