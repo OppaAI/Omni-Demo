@@ -1,0 +1,8 @@
+cff-version: 1.2.0
+message: "If you use Omni-Demo, please cite it as below."
+title: "Omni-Demo: Local Voice and Vision Assistant (Aiko)"
+authors:
+  - name: "OppaAI"
+year: 2026
+url: "https://github.com/OppaAI/Omni-Demo"
+license: Apache-2.0
