@@ -1,5 +1,7 @@
 # Omni Demo
 
+[![OmniRice demo video](https://img.youtube.com/vi/JI9FKbH8m30/maxresdefault.jpg)](https://www.youtube.com/watch?v=JI9FKbH8m30)
+
 ▶ **Demo video (11 min):** [OmniRice 0.1 — Ears, Brain and Mouth in One GGUF File](https://www.youtube.com/watch?v=JI9FKbH8m30)  
 Aiko in this app: Japanese + English voice conversation, live tool call, running locally. Voice in → voice out, one GGUF file through [OmniRice.cpp](https://github.com/OppaAI/omnirice.cpp).
 
@@ -375,3 +377,16 @@ see [LICENSE](LICENSE). Model weights and other third-party assets retain
 their respective licenses. See the
 [OmniRice model card](https://huggingface.co/OppaAI/OmniRice-0.1-E4B-GGUF)
 for model provenance and weight licensing.
+
+## Citation
+
+If you use Omni-Demo, please cite it:
+
+```bibtex
+@misc{oppaai2026omnidemo,
+  title  = {Omni-Demo: Local Voice and Vision Assistant (Aiko)},
+  author = {OppaAI},
+  year   = {2026},
+  url    = {https://github.com/OppaAI/Omni-Demo}
+}
+```
