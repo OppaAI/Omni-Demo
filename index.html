@@ -449,7 +449,7 @@ function playWav(data, turn, emotion, caption, streamed = false) {
 }
 function ensureCtx() {
   if (!state.ctx) {
-    state.ctx = new AudioContext({sampleRate: RATE});
+    state.ctx = new AudioContext();
     state.analyser = state.ctx.createAnalyser(); state.analyser.fftSize = 2048;
     state.analyser.connect(state.ctx.destination);
   }
