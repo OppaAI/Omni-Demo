@@ -1,5 +1,8 @@
 # Omni Demo
 
+▶ **Demo video (11 min):** [OmniRice 0.1 — Ears, Brain and Mouth in One GGUF File](https://www.youtube.com/watch?v=JI9FKbH8m30)  
+Aiko in this app: Japanese + English voice conversation, live tool call, running locally. Voice in → voice out, one GGUF file through [OmniRice.cpp](https://github.com/OppaAI/omnirice.cpp).
+
 Omni Demo is a local voice and vision assistant named Aiko. The browser
 connects to a Python relay, which transcribes speech with SenseVoice, sends
 text and optional camera images to the OmniRice E4B model through the
@@ -63,10 +66,13 @@ model/omnirice-0.1-e4b-i1-q4_k_m.gguf
 
 Download it from the
 [OmniRice model repository](https://huggingface.co/OppaAI/OmniRice-0.1-E4B-GGUF).
+Three bundle variants are published (IQ4_XS, Q4_K_M, Q6_K — only the Gemma
+brain quantization differs); any variant works, place it at the path above
+or point the launcher at your chosen file.
 The `model/` directory is excluded from Git. The worker executable defaults to
 `~/OmniRice.cpp/build-native/bin/omnirice`; set `OMNIRICE_BIN` in `.env` to use
 another build. The runtime requires shared libraries built from a compatible
-llama.cpp revision. See the [OmniRice.cpp build guide](../OmniRice.cpp/README.md).
+llama.cpp revision. See the [OmniRice.cpp build guide](https://github.com/OppaAI/omnirice.cpp).
 
 `setup.sh` provisions these auxiliary assets:
 
@@ -127,7 +133,7 @@ Git-ignored. `OMNIRICE_BIN` can point to the built runtime executable, while
 first GPU. Irodori selects the last GPU exposed by speech.cpp, which assigns
 it to the second 3060 when both cards are visible. The runtime needs CUDA
 libraries built from the compatible llama.cpp revision as described in the
-[OmniRice.cpp build instructions](../OmniRice.cpp/README.md).
+[OmniRice.cpp build instructions](https://github.com/OppaAI/omnirice.cpp).
 
 The launch script starts only the local embedding and optional reranking
 services beside the OmniRice worker. It does not start a standalone Gemma,
