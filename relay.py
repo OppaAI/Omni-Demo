@@ -20,6 +20,7 @@ import secrets
 import time
 import threading
 import subprocess
+import sys
 import tempfile
 import urllib.request
 from pathlib import Path
@@ -420,7 +421,8 @@ class OmniRiceWorker:
                     on_audio(result["audio"])
                 else:
                     operation = body.get("op", "chat")
-                    print(f"worker timing: {operation} wait={acquired_at - queued_at:.2f}s "
+                    label = 'separate ASR' if type(self).__name__ == 'SeparateASRWorker' else 'worker'
+                    print(f"{label} timing: {operation} wait={acquired_at - queued_at:.2f}s "
                           f"run={time.monotonic() - acquired_at:.2f}s", flush=True)
                     return result
 
@@ -457,6 +459,25 @@ class OmniRiceWorker:
             self.process.terminate()
 
 
+class SeparateASRWorker(OmniRiceWorker):
+    """Optional ASR process sharing the bundle, not the chat worker's lock."""
+
+    def __init__(self, bundle, bridge, runtime, threads=4):
+        self.command = [sys.executable, str(ROOT / 'asr_worker.py'), '--bundle', bundle,
+                        '--bridge', bridge, '--runtime', runtime, '--threads', str(threads)]
+        self.process = None
+        self.lock = threading.RLock()
+
+    def start(self):
+        self.process = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        text=True, bufsize=1)
+        atexit.register(self.close)
+        line = self.process.stdout.readline()
+        if not line or json.loads(line).get('sensevoice') != 'ok':
+            self.close()
+            raise RuntimeError('Separate SenseVoice worker failed to start')
+
+
 class GemmaBrain:
     """Gemma 4 12B brain: mic audio -> llama-server /v1/chat/completions.
 
@@ -475,6 +496,7 @@ class GemmaBrain:
         self.web_search_enabled = web_search_enabled
         self.base = base.rstrip("/")
         self.worker = worker
+        self.asr_worker = worker
         self.system = system
         self.memory = memory
         self.extractor = extractor
@@ -1139,7 +1161,8 @@ async def page_turn(conn, config, tts, brain, history) -> None:
 
     async def preview(snapshot, language):
         try:
-            result = await asyncio.to_thread(brain.worker.try_transcribe_preview, snapshot, language)
+            asr_worker = getattr(brain, 'asr_worker', brain.worker)
+            result = await asyncio.to_thread(asr_worker.try_transcribe_preview, snapshot, language)
             if preview_open and result and not turn_task.done() and not turn_task.cancelling():
                 await conn.send(json.dumps({"type": "heard_partial", "text": said_display(result)}))
         except Exception as exc:  # Preview failures must not interrupt the final turn.
@@ -1220,7 +1243,7 @@ async def page_turn(conn, config, tts, brain, history) -> None:
             buf.extend(chunk)
             # Re-run bounded whole-buffer ASR, at most once per two seconds of
             # new speech. Previews never feed the model, tools, or history.
-            if (isinstance(getattr(brain, "worker", None), OmniRiceWorker)
+            if (isinstance(getattr(brain, "asr_worker", getattr(brain, "worker", None)), OmniRiceWorker)
                     and len(buf) - preview_at >= 2 * MIC_RATE * 2
                     and (preview_task is None or preview_task.done())):
                 preview_at = len(buf)
@@ -1267,7 +1290,7 @@ async def page_turn(conn, config, tts, brain, history) -> None:
     else:
         if language not in {"auto", "en", "ja", "zh", "yue", "ko"}:
             language = "auto"
-        said = await asyncio.to_thread(transcribe, bytes(buf), language, brain.worker)
+        said = await asyncio.to_thread(transcribe, bytes(buf), language, getattr(brain, 'asr_worker', brain.worker))
         heard = said_display(said)
         print(f"turn: ASR language={language}, detected={said[:5] if said else 'none'}", flush=True)
         await conn.send(json.dumps({"type": "heard", "text": heard or "(couldn't transcribe)"}))
@@ -1618,6 +1641,20 @@ async def main(host: str, port: int, config: dict) -> None:
         worker=worker,
     )
     await asyncio.to_thread(brain.init)
+    if config.get('SEPARATE_ASR', '0').lower() in ('1', 'true', 'yes', 'on'):
+        separate = SeparateASRWorker(
+            worker.command[worker.command.index('-m') + 1],
+            config.get('ASR_BUNDLE_BRIDGE', str(ROOT / 'build/libaiko-asr-bundle.so')),
+            config.get('ASR_RUNTIME', str(Path.home() / 'OmniRice.cpp/build-native/lib/libomnirice-sensevoice.so')),
+            int(config.get('OMNIRICE_THREADS', '4')))
+        try:
+            await asyncio.to_thread(separate.start)
+        except Exception as exc:
+            separate.close()
+            print(f'separate ASR unavailable; using shared worker: {exc}', flush=True)
+        else:
+            brain.asr_worker = separate
+            print('separate ASR worker ready', flush=True)
     print(f"brain ready ({type(brain).__name__})", flush=True)
     origins = [f"http://localhost:{port}", f"http://127.0.0.1:{port}"]
     print(f"Open http://localhost:{port}", flush=True)

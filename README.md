@@ -143,6 +143,15 @@ The launch script starts only the local embedding and optional reranking
 services beside the OmniRice worker. It does not start a standalone Gemma,
 SenseVoice, or Irodori server.
 
+An experimental ASR-only process can transcribe independently of the main
+OmniRice worker. Run `bash build-asr-bridge.sh`, add `SEPARATE_ASR=1` to `.env`,
+and restart `launch.sh`. This uses the bundled SenseVoice weights, but the main
+worker still loads its own copy, so it requires additional memory and may compete
+for GPU resources. If the separate process fails to start, the relay falls back
+to the shared worker. Remove the setting or use `SEPARATE_ASR=0` to disable it.
+The default build paths assume `~/OmniRice.cpp` and `~/llama.cpp-gemma4`; the
+build script accepts `OMNIRICE_SOURCE`, `LLAMA_SOURCE`, and `LLAMA_LIB` overrides.
+
 Open http://localhost:8092 and Aiko starts after her bow. Your words and Aiko's
 replies appear in the chat panel.
 
