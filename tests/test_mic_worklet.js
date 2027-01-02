@@ -17,4 +17,22 @@ for (const rate of [24000,44100,48000]) {
  for(let i=0;i<100;i++)w.process([[new Float32Array(128).fill(0.1)]]);
  assert.equal(events.length,0);
 }
+// A speaker echo can arrive at any sample offset, not just a multiple of 16.
+{
+ let P, events=[], seed=1;
+ class Base { constructor(){this.port={postMessage:m=>events.push(m)}} }
+ vm.runInNewContext(fs.readFileSync('mic-worklet.js','utf8'),{AudioWorkletProcessor:Base,sampleRate:24000,registerProcessor:(_,p)=>P=p,Int16Array,Float32Array,Math});
+ const w=new P(); w.port.onmessage({data:'auto-on'}); w.port.onmessage({data:'playback-on'});
+ let history=new Float32Array(7);
+ for(let block=0;block<50;block++) {
+  const ref=new Float32Array(128), mic=new Float32Array(128);
+  for(let i=0;i<128;i++) { seed=(Math.imul(seed,1664525)+1013904223)>>>0; ref[i]=(seed/0x100000000-0.5)*0.4; }
+  for(let i=0;i<128;i++) mic[i]=(i<7?history[i]:ref[i-7])*0.8;
+  history=ref.slice(121);
+  w.process([[mic],[ref]]);
+ }
+ assert(!events.some(e=>e.type==='speech-start'), 'delayed playback must not start a turn');
+ for(let block=0;block<30;block++) w.process([[new Float32Array(128).fill(0.1)],[new Float32Array(128)]]);
+ assert(events.some(e=>e.type==='speech-start'), 'independent speech can interrupt playback');
+}
 console.log('VAD start, pause, and microphone-off checks passed');

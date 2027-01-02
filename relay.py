@@ -1102,9 +1102,12 @@ async def page_turn(conn, config, tts, brain, history) -> None:
     turn_task = asyncio.current_task()
 
     async def preview(snapshot, language):
-        result = await asyncio.to_thread(brain.worker.try_transcribe_preview, snapshot, language)
-        if preview_open and result and not turn_task.done() and not turn_task.cancelling():
-            await conn.send(json.dumps({"type": "heard_partial", "text": said_display(result)}))
+        try:
+            result = await asyncio.to_thread(brain.worker.try_transcribe_preview, snapshot, language)
+            if preview_open and result and not turn_task.done() and not turn_task.cancelling():
+                await conn.send(json.dumps({"type": "heard_partial", "text": said_display(result)}))
+        except Exception as exc:  # Preview failures must not interrupt the final turn.
+            print(f"transcript preview failed: {type(exc).__name__}: {exc}", flush=True)
 
     while True:
         frame = json.loads(await conn.recv())

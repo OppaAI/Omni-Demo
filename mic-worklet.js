@@ -71,7 +71,9 @@ class MicProcessor extends AudioWorkletProcessor {
         for (let i = 0; i < channel.length; i += 4) micEnergy += channel[i] * channel[i];
         let best = 0;
         const maxDelay = Math.min(this.referenceCount - channel.length, Math.floor(sampleRate * 0.3));
-        for (let delay = 0; delay <= maxDelay; delay += 16) {
+        // Search every sample: a coarse delay grid can miss speech echoes when
+        // the actual acoustic delay falls between two candidate offsets.
+        for (let delay = 0; delay <= maxDelay; delay++) {
           let dot = 0, refEnergy = 0;
           let base = (this.referencePos - channel.length - delay + this.reference.length) % this.reference.length;
           for (let i = 0; i < channel.length; i += 4) {
