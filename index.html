@@ -412,7 +412,7 @@ function stopPlayback() {
   }
   playChain = Promise.resolve();
 }
-function playWav(data, turn, emotion, caption, streamed = false) {
+function playWav(data, turn, emotion, caption, streamed = false, pauseBefore = false) {
   const current = karaoke;
   playChain = playChain.then(async () => {
     if (turn !== state.turn || !state.live) return;
@@ -426,7 +426,7 @@ function playWav(data, turn, emotion, caption, streamed = false) {
     if (current && current.turn === turn && caption) {
       const chars = Array.from(current.text);
       const charsPerSecond = /[\u3040-\u30ff\u3400-\u9fff]/.test(current.text) ? 7 : 16;
-      const start = state.ctx.currentTime;
+      const start = state.ctx.currentTime + (pauseBefore ? 0.4 : 0);
       const reveal = () => {
         if (karaoke !== current || turn !== state.turn) return;
         const fraction = Math.min(1, Math.max(0, (state.ctx.currentTime - start) / decoded.duration));
@@ -439,7 +439,7 @@ function playWav(data, turn, emotion, caption, streamed = false) {
       };
       current.timer = requestAnimationFrame(reveal);
     }
-    await new Promise(resolve => { source.onended = resolve; source.start(); });
+    await new Promise(resolve => { source.onended = resolve; source.start(state.ctx.currentTime + (pauseBefore ? 0.4 : 0)); });
     if (karaoke === current && current) {
       if (streamed) {
         cancelAnimationFrame(current.timer);
@@ -501,7 +501,7 @@ function connect() {
     }
     if (f.type === 'audio') {
       if (karaoke && karaoke.turn === f.turn_id) karaoke.audio = true;
-      playWav(f.data, f.turn_id, emotionFor(f.text, replyEmotion), f.text, f.stream === true);
+      playWav(f.data, f.turn_id, emotionFor(f.text, replyEmotion), f.text, f.stream === true, f.pause_before === true);
     }
   };
   ws.onclose = () => {

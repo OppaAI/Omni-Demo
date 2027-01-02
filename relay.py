@@ -1330,16 +1330,21 @@ async def page_turn(conn, config, tts, brain, history) -> None:
             audio_queue = asyncio.Queue()
             turn_closed = threading.Event()
 
-            def publish(data, error=None):
+            def publish(data, error=None, pause_before=False):
                 if not turn_closed.is_set():
-                    loop.call_soon_threadsafe(audio_queue.put_nowait, (data, error))
+                    loop.call_soon_threadsafe(audio_queue.put_nowait, (data, error, pause_before))
 
             def synthesize():
                 try:
-                    for sentence in speech_sentences(full):
+                    for index, sentence in enumerate(speech_sentences(full)):
                         if turn_closed.is_set():
                             break
-                        tts.stream_speech(sentence, publish)
+                        first_chunk = True
+                        def publish_sentence(data):
+                            nonlocal first_chunk
+                            publish(data, pause_before=index > 0 and first_chunk)
+                            first_chunk = False
+                        tts.stream_speech(sentence, publish_sentence)
                 except Exception as exc:
                     publish(None, exc)
                 else:
@@ -1349,7 +1354,7 @@ async def page_turn(conn, config, tts, brain, history) -> None:
             audio_task = asyncio.create_task(asyncio.to_thread(synthesize))
             try:
                 while True:
-                    data, error = await audio_queue.get()
+                    data, error, pause_before = await audio_queue.get()
                     if error:
                         raise error
                     if data is None:
@@ -1361,6 +1366,7 @@ async def page_turn(conn, config, tts, brain, history) -> None:
                         first_audio = False
                     await conn.send(json.dumps({
                         "type": "audio", "text": full, "data": data, "stream": True,
+                        "pause_before": pause_before,
                     }))
                 await audio_task
             finally:
